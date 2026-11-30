@@ -45,11 +45,10 @@ def infer_enhance_tier(item_dict: Dict[str, Any]) -> int:
     if cat not in equip_cats:
         return 0
 
-    star = max(0, int(item_dict.get("star", 0) or 0))
     up_star = max(0, int(item_dict.get("upgrade_star", 0) or 0))
-    asc_star = max(0, int(item_dict.get("ascension_star", 0) or 0))
     attach_done = max(0, int(item_dict.get("attach_done", 0) or 0))
-    return 1 if (star > 0 or up_star > 0 or asc_star > 0 or attach_done > 0) else 0
+    has_enchant = bool(item_dict.get("has_enchant", False))
+    return 1 if (up_star > 0 or attach_done > 0 or has_enchant) else 0
 
 
 class ItemPriceTracker:

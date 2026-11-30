@@ -219,13 +219,10 @@ def format_enhance_badge(it_dict: Dict[str, Any]) -> str:
     if it_dict.get("category", "") not in EQUIP_CATEGORIES:
         return ""
     parts = []
-    star = max(0, int(it_dict.get("upgrade_star", 0) or 0), int(it_dict.get("star", 0) or 0))
-    asc = max(0, int(it_dict.get("ascension_star", 0) or 0))
+    up_star = max(0, int(it_dict.get("upgrade_star", 0) or 0))
     attach = max(0, int(it_dict.get("attach_done", 0) or 0))
-    if asc > 0:
-        parts.append(f"Thăng Tinh +{asc}")
-    elif star > 0:
-        parts.append(f"⭐+{star}")
+    if up_star > 0:
+        parts.append(f"⭐+{up_star}")
     if attach > 0:
         parts.append(f"Khảm {attach}")
     if it_dict.get("has_enchant"):
