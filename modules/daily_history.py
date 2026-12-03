@@ -8,6 +8,8 @@ Also checks legacy storage/lottery_results.json for seamless backward compatibil
 """
 
 import os
+import re
+import html
 import json
 import time
 import threading
@@ -262,8 +264,8 @@ class DailyHistoryManager:
         return cls.get_lottery_summary()
 
     @classmethod
-    def get_recent_lottery_overview(cls, limit: int = 7) -> List[Dict[str, Any]]:
-        """Trả về thống kê tóm tắt các ngày rút thưởng gần nhất (mặc định 7 ngày)."""
+    def get_recent_lottery_overview(cls, limit: int = 10) -> List[Dict[str, Any]]:
+        """Trả về thống kê tóm tắt các ngày rút thưởng gần nhất (mặc định 10 ngày)."""
         dates = cls.get_all_lottery_dates()
         overview = []
         for d_str in dates[:limit]:
@@ -272,13 +274,31 @@ class DailyHistoryManager:
                 display_date = datetime.strptime(d_str, "%Y-%m-%d").strftime("%d/%m/%Y")
             except Exception:
                 display_date = d_str
+            top_records = [
+                {
+                    "char_name": r.get("char_name", "N/A"),
+                    "username": r.get("username", "N/A"),
+                    "best_number": r.get("best_number", 0),
+                }
+                for r in s.get("top_records", [])[:3]
+            ]
+            lucky_321_records = [
+                {
+                    "char_name": r.get("char_name", "N/A"),
+                    "username": r.get("username", "N/A"),
+                    "rolls_done": r.get("rolls_done", 0),
+                }
+                for r in s.get("lucky_321_records", [])
+            ]
             overview.append({
                 "date": d_str,
                 "display_date": display_date,
                 "total_chars": s.get("total_chars", 0),
                 "best_all": s.get("best_all", 0),
                 "hit_target": s.get("hit_target", 0),
-                "hit_max": s.get("hit_max", 0)
+                "hit_max": s.get("hit_max", 0),
+                "top_records": top_records,
+                "lucky_321_records": lucky_321_records,
             })
         return overview
 
@@ -771,6 +791,9 @@ class DailyHistoryManager:
             except Exception:
                 pass
 
+            if status == "SUCCESS" and cls.is_black_cat_egg(item_name):
+                cls._append_meo_den_record_locked(today_str, record)
+
     @classmethod
     def get_today_login_lottery_summary(cls) -> Dict[str, Any]:
         """Thống kê chi tiết kết quả rút thưởng login hôm nay."""
@@ -931,4 +954,281 @@ class DailyHistoryManager:
 
         lines.append("━━━━━━━━━━━━━━━━━━━━━━")
         lines.append("🟢 <i>Đang khôi phục trạng thái treo Online nhận quà 24/7...</i>")
+        return "\n".join(lines)
+
+    # =========================================================================
+    # BLACK CAT EGG (TRỨNG MÈO ĐEN) PERSISTENT HISTORY
+    # =========================================================================
+
+    @classmethod
+    def _get_meo_den_path(cls) -> str:
+        os.makedirs(settings.storage_dir, exist_ok=True)
+        return os.path.join(settings.storage_dir, "meo_den_history.json")
+
+    @classmethod
+    def is_black_cat_egg(cls, item_name: str) -> bool:
+        """Kiểm tra tên vật phẩm có phải Trứng Mèo Đen hay không."""
+        if not item_name:
+            return False
+        low = str(item_name).strip().lower()
+        return "mèo đen" in low or "meo den" in low
+
+    @classmethod
+    def _extract_reload_count(cls, message: str) -> Optional[int]:
+        """Trích xuất số lần reload từ message kết quả rút thưởng (nếu có)."""
+        if not message:
+            return None
+        m = re.search(r"Reload\s+(\d+)\s+lần", str(message), flags=re.IGNORECASE)
+        if m:
+            try:
+                return int(m.group(1))
+            except ValueError:
+                return None
+        return None
+
+    @classmethod
+    def _build_meo_den_entry(cls, date_str: str, record: Dict[str, Any]) -> Dict[str, Any]:
+        """Chuẩn hóa một bản ghi trúng Trứng Mèo Đen."""
+        msg = str(record.get("message") or "")
+        reload_count = record.get("reload_count")
+        if reload_count is None:
+            reload_count = cls._extract_reload_count(msg)
+
+        return {
+            "date": str(record.get("date") or date_str or ""),
+            "time": str(record.get("time") or ""),
+            "username": str(record.get("username") or ""),
+            "char_name": str(record.get("char_name") or ""),
+            "level": int(record.get("level") or 0),
+            "focus_index": int(record.get("focus_index") if record.get("focus_index") is not None else -1),
+            "item_name": str(record.get("item_name") or "Trứng Mèo Đen"),
+            "message": msg,
+            "reload_count": reload_count,
+        }
+
+    @classmethod
+    def _meo_den_dedup_key(cls, entry: Dict[str, Any]) -> tuple:
+        u = str(entry.get("username") or "").strip().lower()
+        c = str(entry.get("char_name") or "").strip().lower()
+        d = str(entry.get("date") or "").strip()
+        return (d, u, c)
+
+    @classmethod
+    def _load_meo_den_entries_locked(cls) -> List[Dict[str, Any]]:
+        file_path = cls._get_meo_den_path()
+        if not os.path.exists(file_path):
+            return []
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                raw = raw.get("records", [])
+            if not isinstance(raw, list):
+                return []
+            return [
+                cls._build_meo_den_entry(str(item.get("date") or ""), item)
+                for item in raw
+                if isinstance(item, dict)
+            ]
+        except Exception:
+            return []
+
+    @classmethod
+    def _append_meo_den_record_locked(cls, date_str: str, record: Dict[str, Any]) -> None:
+        """Lưu bền vững lượt trúng Trứng Mèo Đen (không bị prune 14 ngày)."""
+        entry = cls._build_meo_den_entry(date_str, record)
+        entries = cls._load_meo_den_entries_locked()
+        by_key: Dict[tuple, Dict[str, Any]] = {}
+        for existing in entries:
+            by_key[cls._meo_den_dedup_key(existing)] = existing
+        by_key[cls._meo_den_dedup_key(entry)] = entry
+
+        merged = sorted(
+            by_key.values(),
+            key=lambda x: (x.get("date", ""), x.get("time", "")),
+            reverse=True,
+        )
+        try:
+            atomic_write_json(cls._get_meo_den_path(), merged, indent=2)
+        except Exception:
+            pass
+
+    @classmethod
+    def get_black_cat_egg_history(cls, target_date: Optional[str] = None) -> List[Dict[str, Any]]:
+        """
+        Trả về danh sách lịch sử trúng Trứng Mèo Đen (mới nhất -> cũ nhất).
+        Tự động hợp nhất từ storage/meo_den_history.json, storage/login_lottery_history.json
+        và cache trong RAM để không bỏ sót dữ liệu cũ hay dữ liệu vừa quay xong.
+        """
+        today_str = datetime.now(VN_TZ).strftime("%Y-%m-%d")
+
+        with _HISTORY_LOCK:
+            existing_entries = cls._load_meo_den_entries_locked()
+            by_key: Dict[tuple, Dict[str, Any]] = {}
+            for existing in existing_entries:
+                by_key[cls._meo_den_dedup_key(existing)] = existing
+
+            changed = False
+
+            # 1. Quét toàn bộ login_lottery_history.json trên đĩa
+            login_path = cls._get_login_lottery_path()
+            if os.path.exists(login_path):
+                try:
+                    with open(login_path, "r", encoding="utf-8") as f:
+                        all_login = json.load(f)
+                    if isinstance(all_login, dict):
+                        for d_str, day_recs in all_login.items():
+                            if not isinstance(day_recs, dict):
+                                continue
+                            for r in day_recs.values():
+                                if not isinstance(r, dict):
+                                    continue
+                                if r.get("status") == "SUCCESS" and cls.is_black_cat_egg(r.get("item_name", "")):
+                                    entry = cls._build_meo_den_entry(str(d_str), r)
+                                    k = cls._meo_den_dedup_key(entry)
+                                    if k not in by_key:
+                                        changed = True
+                                    by_key[k] = entry
+                except Exception:
+                    pass
+
+            # 2. Quét cache hôm nay trong RAM nếu khớp ngày
+            if cls._login_lottery_cache_date == today_str and isinstance(cls._login_lottery_cache, dict):
+                for r in cls._login_lottery_cache.values():
+                    if not isinstance(r, dict):
+                        continue
+                    if r.get("status") == "SUCCESS" and cls.is_black_cat_egg(r.get("item_name", "")):
+                        entry = cls._build_meo_den_entry(today_str, r)
+                        k = cls._meo_den_dedup_key(entry)
+                        if k not in by_key:
+                            changed = True
+                        by_key[k] = entry
+
+            merged = sorted(
+                by_key.values(),
+                key=lambda x: (x.get("date", ""), x.get("time", "")),
+                reverse=True,
+            )
+
+            # Đồng bộ ra meo_den_history.json nếu phát hiện bản ghi mới hoặc file chưa tồn tại
+            if merged and (changed or not os.path.exists(cls._get_meo_den_path())):
+                try:
+                    atomic_write_json(cls._get_meo_den_path(), merged, indent=2)
+                except Exception:
+                    pass
+
+        if target_date:
+            merged = [e for e in merged if e.get("date") == target_date]
+
+        result: List[Dict[str, Any]] = []
+        for entry in merged:
+            item = dict(entry)
+            d_str = item.get("date", "")
+            try:
+                item["display_date"] = datetime.strptime(d_str, "%Y-%m-%d").strftime("%d/%m/%Y")
+            except Exception:
+                item["display_date"] = d_str
+            result.append(item)
+        return result
+
+    @classmethod
+    def format_meo_den_history_message(
+        cls,
+        target_date: Optional[str] = None,
+        limit: int = 30
+    ) -> str:
+        """Tạo thông báo Telegram HTML liệt kê lịch sử rút trúng Trứng Mèo Đen."""
+        records = cls.get_black_cat_egg_history(target_date=target_date)
+
+        display_target = ""
+        if target_date:
+            try:
+                display_target = datetime.strptime(target_date, "%Y-%m-%d").strftime("%d/%m/%Y")
+            except Exception:
+                display_target = target_date
+
+        title = "🐱 <b>LỊCH SỬ RÚT THƯỞNG TRỨNG MÈO ĐEN</b>"
+        if not records:
+            if target_date:
+                return (
+                    f"{title}\n"
+                    "━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"📅 <b>Ngày kiểm tra:</b> {html.escape(display_target)}\n"
+                    "⚠️ <i>Ngày này chưa có nhân vật nào rút trúng Trứng Mèo Đen.</i>\n"
+                    "━━━━━━━━━━━━━━━━━━━━━━"
+                )
+            return (
+                f"{title}\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                "⚠️ <i>Hiện chưa ghi nhận lượt rút trúng Trứng Mèo Đen nào.</i>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━"
+            )
+
+        distinct_days = sorted({r.get("date", "") for r in records if r.get("date")}, reverse=True)
+        shown_records = records[:limit] if limit and limit > 0 else records
+
+        lines = [
+            title,
+            "━━━━━━━━━━━━━━━━━━━━━━",
+        ]
+        if target_date:
+            lines.append(f"📅 <b>Ngày kiểm tra:</b> {html.escape(display_target)}")
+            lines.append(f"🔥 <b>Số Trứng Mèo Đen trúng:</b> <b>{len(records)}</b> trứng")
+        else:
+            lines.append(f"🔥 <b>Tổng số Trứng Mèo Đen đã trúng:</b> <b>{len(records)}</b> trứng")
+            lines.append(f"📅 <b>Số ngày có người trúng:</b> <b>{len(distinct_days)}</b> ngày")
+        lines.append("━━━━━━━━━━━━━━━━━━━━━━")
+
+        footer_lines = [
+            "━━━━━━━━━━━━━━━━━━━━━━",
+            "💾 <i>Lịch sử Trứng Mèo Đen được lưu lâu dài tại storage/meo_den_history.json</i>",
+        ]
+        max_total_chars = 3850
+        reserve_chars = sum(len(x) + 1 for x in footer_lines) + 80
+        current_chars = sum(len(x) + 1 for x in lines)
+
+        # Gom nhóm giữ nguyên thứ tự ngày mới nhất -> cũ nhất
+        grouped_days: List[tuple] = []
+        day_map: Dict[str, List[Dict[str, Any]]] = {}
+        for r in shown_records:
+            d_str = r.get("date", "")
+            if d_str not in day_map:
+                day_map[d_str] = []
+                grouped_days.append((d_str, r.get("display_date", d_str), day_map[d_str]))
+            day_map[d_str].append(r)
+
+        shown_count = 0
+        budget_reached = False
+        for _, disp_date, day_items in grouped_days:
+            day_header = f"📅 <b>Ngày {html.escape(disp_date)}</b> ({len(day_items)} trứng):"
+            if shown_count > 0 and current_chars + len(day_header) + 1 + reserve_chars > max_total_chars:
+                budget_reached = True
+                break
+            lines.append(day_header)
+            current_chars += len(day_header) + 1
+
+            for it in day_items:
+                char_name = html.escape(str(it.get("char_name") or "N/A"))
+                username = html.escape(str(it.get("username") or "N/A"))
+                level = int(it.get("level") or 0)
+                time_str = html.escape(str(it.get("time") or "--:--:--"))
+                reload_count = it.get("reload_count")
+                reload_part = f" | Reload {reload_count} lần" if reload_count is not None else ""
+                item_line = (
+                    f"  • 🐱 <b>{char_name}</b> (Lv.{level}) | Acc: <code>{username}</code> | Lúc {time_str}{reload_part}"
+                )
+                if shown_count > 0 and current_chars + len(item_line) + 1 + reserve_chars > max_total_chars:
+                    budget_reached = True
+                    break
+                lines.append(item_line)
+                current_chars += len(item_line) + 1
+                shown_count += 1
+            if budget_reached:
+                break
+
+        remaining = len(records) - shown_count
+        if remaining > 0:
+            lines.append(f"\n<i>... và {remaining} lượt cũ hơn.</i>")
+
+        lines.extend(footer_lines)
         return "\n".join(lines)

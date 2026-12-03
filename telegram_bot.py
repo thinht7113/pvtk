@@ -159,6 +159,7 @@ class TelegramBot:
             {"command": "rut_login", "description": "Kích hoạt Rút Thưởng Login (Lv35+) ngay lập tức"},
             {"command": "rut_thuong", "description": "Kích hoạt Rút Thưởng May Mắn (Lv30+) ngay"},
             {"command": "lich_su", "description": "Xem lịch sử hoàn thành hôm nay"},
+            {"command": "ls_meoden", "description": "Xem lịch sử rút thưởng trúng Trứng Mèo Đen"},
             {"command": "ls_mayman", "description": "Xem lịch sử rút số may mắn các ngày trước đó"},
             {"command": "gui_bac", "description": "Gửi Bạc đến ID nhân vật (Test 1 lần + Xác nhận)"},
             {"command": "gui_exp", "description": "Gửi vé EXP đến ID nhân vật (Test + Xác nhận)"},
@@ -502,6 +503,8 @@ class TelegramBot:
                 self._cmd_rut_thuong(chat_id)
             elif sub == "lich_su":
                 self._cmd_lich_su(chat_id)
+            elif sub == "ls_meoden":
+                self._cmd_ls_meoden(chat_id, [])
             elif sub == "ls_mayman":
                 self._cmd_ls_mayman(chat_id, [])
             elif sub == "main":
@@ -512,6 +515,15 @@ class TelegramBot:
                 self._cmd_vao_thanh(chat_id, [])
             elif sub == "restart":
                 self._cmd_restart(chat_id)
+            return
+
+        if data.startswith("ls_meoden_date:"):
+            target_date = data.split(":", 1)[1]
+            self.answer_callback_query(cb_id)
+            if target_date == "all":
+                self._cmd_ls_meoden(chat_id, [])
+            else:
+                self._show_meo_den_history(chat_id, target_date=target_date)
             return
 
         if data.startswith("ls_mayman_date:"):
@@ -612,6 +624,8 @@ class TelegramBot:
             self._cmd_rut_thuong(chat_id)
         elif cmd in ("/lich_su", "/history"):
             self._cmd_lich_su(chat_id)
+        elif cmd in ("/ls_meoden", "/meoden", "/meo_den", "/trung_meo_den", "/ls_trung_meo_den", "/lich_su_meo_den"):
+            self._cmd_ls_meoden(chat_id, args)
         elif cmd in ("/ls_mayman", "/ls_rut_thuong", "/lich_su_may_man", "/lich_su_rut_thuong"):
             self._cmd_ls_mayman(chat_id, args)
         elif cmd == "/treo_online":
@@ -669,6 +683,7 @@ class TelegramBot:
             "• <code>/rut_login</code> : Kích hoạt Rút Thưởng Login (Lv35+) ngay lập tức\n"
             "• <code>/rut_thuong</code> : Kích hoạt Rút Thưởng May Mắn (Lv30+) ngay\n"
             "• <code>/lich_su</code> : Xem lịch sử hoàn thành hôm nay\n"
+            "• <code>/ls_meoden [ngày]</code> : Xem lịch sử rút thưởng trúng Trứng Mèo Đen\n"
             "• <code>/ls_mayman [ngày]</code> : Xem lịch sử rút số may mắn các ngày trước đó\n"
             "• <code>/treo_online</code> : Kiểm tra & Khởi động lại luồng treo nhận quà\n"
             "• <code>/ban_vp &lt;từ khóa&gt;</code> : Bán vật phẩm chỉ định trong túi đồ vào Shop lấy Bạc (ví dụ: /ban_vp kim cương, thuốc)\n"
@@ -707,8 +722,11 @@ class TelegramBot:
                     {"text": "🎲 Rút May Mắn", "callback_data": "menu:rut_thuong"}
                 ],
                 [
-                    {"text": "📜 Lịch Sử Hôm Nay", "callback_data": "menu:lich_su"},
-                    {"text": "📅 Lịch Sử Rút May Mắn", "callback_data": "menu:ls_mayman"}
+                    {"text": "📜 Lịch Sử Hôm Nay", "callback_data": "menu:lich_su"}
+                ],
+                [
+                    {"text": "🐱 LS Trứng Mèo Đen", "callback_data": "menu:ls_meoden"},
+                    {"text": "🎲 LS Rút May Mắn", "callback_data": "menu:ls_mayman"}
                 ],
                 [
                     {"text": "🎓 Vấn Đáp", "callback_data": "menu:van_dap"},
@@ -2023,63 +2041,137 @@ class TelegramBot:
                 "━━━━━━━━━━━━━━━━━━━━━━\n"
                 "💡 <i>Tất cả các nhân vật trên sẽ tự động BỎ QUA khi rút thưởng hoặc vấn đáp chạy lại để tránh lặp đi lặp lại!</i>"
             )
-            self.send_message(msg, chat_id)
+            keyboard = {
+                "inline_keyboard": [
+                    [
+                        {"text": "🐱 LS Trứng Mèo Đen", "callback_data": "menu:ls_meoden"},
+                        {"text": "🎲 LS Rút May Mắn", "callback_data": "menu:ls_mayman"}
+                    ],
+                    [
+                        {"text": "🔙 Quay Lại Menu", "callback_data": "menu:main"}
+                    ]
+                ]
+            }
+            self.send_message(msg, chat_id, reply_markup=keyboard)
         except Exception as e:
             self.send_message(f"❌ Lỗi đọc lịch sử: {e}", chat_id)
 
+    def _parse_history_date_arg(self, raw_arg: str, now_dt: datetime) -> str:
+        """Chuẩn hóa tham số ngày (N ngày trước, DD/MM[/YYYY], YYYY-MM-DD, MM-DD) thành YYYY-MM-DD."""
+        raw = (raw_arg or "").strip()
+        if not raw:
+            return ""
+        try:
+            if raw.isdigit():
+                days_ago = int(raw)
+                return (now_dt - timedelta(days=days_ago)).strftime("%Y-%m-%d")
+
+            if "/" in raw:
+                parts = raw.split("/")
+                if len(parts) == 3:
+                    d, m, y = int(parts[0]), int(parts[1]), int(parts[2])
+                    if y < 100:
+                        y += 2000
+                    return datetime(y, m, d).strftime("%Y-%m-%d")
+                if len(parts) == 2:
+                    d, m = int(parts[0]), int(parts[1])
+                    return datetime(now_dt.year, m, d).strftime("%Y-%m-%d")
+
+            if "-" in raw:
+                parts = raw.split("-")
+                if len(parts) == 3:
+                    if len(parts[0]) == 4:
+                        y, m, d = int(parts[0]), int(parts[1]), int(parts[2])
+                    else:
+                        d, m, y = int(parts[0]), int(parts[1]), int(parts[2])
+                        if y < 100:
+                            y += 2000
+                    return datetime(y, m, d).strftime("%Y-%m-%d")
+                if len(parts) == 2:
+                    m, d = int(parts[0]), int(parts[1])
+                    return datetime(now_dt.year, m, d).strftime("%Y-%m-%d")
+        except ValueError:
+            return ""
+        return ""
+
+    def _cmd_ls_meoden(self, chat_id: str, args: List[str]):
+        try:
+            now_dt = datetime.now(timezone(timedelta(hours=7)))
+            target_date: Optional[str] = None
+            if args:
+                raw_arg = args[0].strip()
+                parsed = self._parse_history_date_arg(raw_arg, now_dt)
+                if not parsed:
+                    self.send_message(
+                        f"⚠️ Định dạng ngày '<code>{html.escape(raw_arg)}</code>' không hợp lệ.\n"
+                        "💡 Vui lòng nhập theo định dạng: <code>/ls_meoden DD/MM/YYYY</code> hoặc <code>/ls_meoden 1</code> (xem hôm qua).",
+                        chat_id
+                    )
+                    return
+                target_date = parsed
+
+            self._show_meo_den_history(chat_id, target_date=target_date)
+        except Exception as e:
+            self.send_message(f"❌ Lỗi tải lịch sử Trứng Mèo Đen: {e}", chat_id)
+
+    def _show_meo_den_history(self, chat_id: str, target_date: Optional[str] = None):
+        try:
+            from modules.daily_history import DailyHistoryManager
+            msg = DailyHistoryManager.format_meo_den_history_message(
+                target_date=target_date,
+                limit=30
+            )
+            keyboard_rows = []
+            if target_date:
+                keyboard_rows.append([
+                    {"text": "🐱 Xem Tất Cả Trứng Mèo Đen", "callback_data": "menu:ls_meoden"}
+                ])
+            keyboard_rows.append([
+                {"text": "🎲 LS Rút May Mắn", "callback_data": "menu:ls_mayman"},
+                {"text": "📜 Lịch Sử Hôm Nay", "callback_data": "menu:lich_su"}
+            ])
+            keyboard_rows.append([
+                {"text": "🔙 Quay Lại Menu", "callback_data": "menu:main"}
+            ])
+            reply_markup = {"inline_keyboard": keyboard_rows}
+            self.send_message(msg, chat_id, reply_markup=reply_markup)
+        except Exception as e:
+            self.send_message(f"❌ Lỗi hiển thị lịch sử Trứng Mèo Đen: {e}", chat_id)
+
     def _cmd_ls_mayman(self, chat_id: str, args: List[str]):
         try:
-            from datetime import datetime, timezone, timedelta
             from modules.daily_history import DailyHistoryManager
             now_dt = datetime.now(timezone(timedelta(hours=7)))
 
             if args:
                 raw_arg = args[0].strip()
-                target_date = ""
-
-                # Case 1: Số nguyên ngày trước (VD: 1 = hôm qua, 2 = 2 ngày trước)
-                if raw_arg.isdigit():
-                    days_ago = int(raw_arg)
-                    target_dt = now_dt - timedelta(days=days_ago)
-                    target_date = target_dt.strftime("%Y-%m-%d")
-                # Case 2: DD/MM/YYYY hoặc DD/MM
-                elif "/" in raw_arg:
-                    parts = raw_arg.split("/")
-                    if len(parts) == 3:
-                        d, m, y = parts
-                        if len(y) == 2:
-                            y = "20" + y
-                        target_date = f"{int(y):04d}-{int(m):02d}-{int(d):02d}"
-                    elif len(parts) == 2:
-                        d, m = parts
-                        target_date = f"{now_dt.year:04d}-{int(m):02d}-{int(d):02d}"
-                # Case 3: YYYY-MM-DD hoặc MM-DD
-                elif "-" in raw_arg:
-                    parts = raw_arg.split("-")
-                    if len(parts) == 3:
-                        target_date = raw_arg
-                    elif len(parts) == 2:
-                        target_date = f"{now_dt.year:04d}-{int(parts[0]):02d}-{int(parts[1]):02d}"
+                target_date = self._parse_history_date_arg(raw_arg, now_dt)
 
                 if target_date:
                     self._show_lottery_history_for_date(chat_id, target_date)
                     return
                 else:
                     self.send_message(
-                        f"⚠️ Định dạng ngày '<code>{raw_arg}</code>' không hợp lệ.\n"
+                        f"⚠️ Định dạng ngày '<code>{html.escape(raw_arg)}</code>' không hợp lệ.\n"
                         "💡 Vui lòng nhập theo định dạng: <code>/ls_mayman DD/MM/YYYY</code> hoặc <code>/ls_mayman 1</code> (xem hôm qua).",
                         chat_id
                     )
                     return
 
             # Nếu không có tham số: Hiển thị tóm tắt các ngày gần nhất kèm nút bấm xem chi tiết
-            overview = DailyHistoryManager.get_recent_lottery_overview(limit=6)
+            overview = DailyHistoryManager.get_recent_lottery_overview(limit=10)
             if not overview:
                 self.send_message(
                     "🎲 <b>LỊCH SỬ RÚT SỐ MAY MẮN</b>\n"
                     "━━━━━━━━━━━━━━━━━━━━━━\n"
                     "⚠️ <i>Hiện chưa có dữ liệu lịch sử rút thưởng nào được lưu.</i>",
-                    chat_id
+                    chat_id,
+                    reply_markup={
+                        "inline_keyboard": [[
+                            {"text": "🐱 LS Trứng Mèo Đen", "callback_data": "menu:ls_meoden"},
+                            {"text": "🔙 Quay Lại Menu", "callback_data": "menu:main"}
+                        ]]
+                    }
                 )
                 return
 
@@ -2097,11 +2189,33 @@ class TelegramBot:
                 best = item["best_all"]
                 hit321 = item["hit_target"]
                 hit1000 = item["hit_max"]
+                top_records = item.get("top_records", [])
+                lucky_321_records = item.get("lucky_321_records", [])
+
+                top_text = ""
+                if top_records:
+                    t0 = top_records[0]
+                    tc = html.escape(str(t0.get("char_name") or "N/A"))
+                    tu = html.escape(str(t0.get("username") or "N/A"))
+                    extra_top = f" +{len(top_records) - 1}" if len(top_records) > 1 else ""
+                    top_text = f" ({tc} - <code>{tu}</code>{extra_top})"
+
+                if hit321 > 0 and lucky_321_records:
+                    shown_321 = [
+                        f"{html.escape(str(r.get('char_name') or 'N/A'))} (<code>{html.escape(str(r.get('username') or 'N/A'))}</code>)"
+                        for r in lucky_321_records[:3]
+                    ]
+                    remain_321 = hit321 - len(shown_321)
+                    if remain_321 > 0:
+                        shown_321.append(f"+{remain_321} NV khác")
+                    lucky_line = f"  • Trúng 321 (<b>{hit321}</b>): {', '.join(shown_321)}"
+                else:
+                    lucky_line = f"  • Trúng 321: <b>{hit321}</b> NV"
 
                 lines.append(
-                    f"📅 <b>Ngày {disp_d}:</b>\n"
-                    f"  • Tham gia: <b>{total}</b> NV | Điểm cao nhất: <b>{best}</b>\n"
-                    f"  • Trúng 321: <b>{hit321}</b> NV | Đạt max 1000: <b>{hit1000}</b> NV"
+                    f"📅 <b>Ngày {disp_d}</b> ({total} NV):\n"
+                    f"  • Cao nhất: <b>{best}</b>{top_text} | Max 1000: <b>{hit1000}</b>\n"
+                    f"{lucky_line}"
                 )
 
                 short_label = f"📅 {disp_d[:5]}" if disp_d != now_dt.strftime("%d/%m/%Y") else f"📅 Hôm nay ({disp_d[:5]})"
@@ -2118,7 +2232,10 @@ class TelegramBot:
                 "👉 <code>/ls_mayman &lt;ngày&gt;</code> <i>(VD: <code>/ls_mayman 15/10/2026</code> hoặc <code>/ls_mayman 1</code> để xem hôm qua)</i>"
             )
 
-            keyboard_buttons.append([{"text": "🔙 Quay Lại Menu", "callback_data": "menu:main"}])
+            keyboard_buttons.append([
+                {"text": "🐱 LS Trứng Mèo Đen", "callback_data": "menu:ls_meoden"},
+                {"text": "🔙 Quay Lại Menu", "callback_data": "menu:main"}
+            ])
             reply_markup = {"inline_keyboard": keyboard_buttons}
 
             self.send_message("\n".join(lines), chat_id, reply_markup=reply_markup)
@@ -2136,6 +2253,9 @@ class TelegramBot:
                 "inline_keyboard": [
                     [
                         {"text": "📅 Xem Tất Cả Các Ngày", "callback_data": "menu:ls_mayman"},
+                        {"text": "🐱 LS Trứng Mèo Đen", "callback_data": "menu:ls_meoden"}
+                    ],
+                    [
                         {"text": "🔙 Menu Chính", "callback_data": "menu:main"}
                     ]
                 ]
