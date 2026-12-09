@@ -138,57 +138,64 @@ class CityManager:
 
         from modules.free_proxy import FreeProxyManager
 
-        # Thử lần lượt các tài khoản đầu tiên (luôn đi qua Proxy)
+        # Thử lần lượt các tài khoản đầu tiên (dùng shared proxy helper)
         for acc in accounts[:3]:
             u, p = acc[0], acc[1]
-            acc_proxy = acc[2] if len(acc) >= 3 and not proxy else proxy
-            acquired_proxy = None
-            if not acc_proxy:
-                acquired_proxy = FreeProxyManager.acquire_proxy()
-                acc_proxy = acquired_proxy
-            if not acc_proxy:
+            pref_proxy = acc[2] if len(acc) >= 3 and not proxy else proxy
+            proxies_to_try, acquired_proxies = FreeProxyManager.build_candidate_proxies(pref_proxy, extra_count=1)
+            if not proxies_to_try:
                 continue
-            conn = None
             try:
-                login_data, err = AuthManager.master_login(settings.master_host, settings.master_port, u, p, proxy=acc_proxy)
-                if not login_data:
-                    if acquired_proxy:
-                        FreeProxyManager.mark_proxy_dead(acquired_proxy)
-                    continue
-
-                conn = AuthManager.connect_game_server(settings.game_host, settings.game_port, login_data[0], login_data[1], proxy=acc_proxy)
-                if not conn:
-                    if acquired_proxy:
-                        FreeProxyManager.mark_proxy_dead(acquired_proxy)
-                    continue
-
-                chars = AuthManager.fetch_character_list(conn)
-                if not chars:
-                    continue
-
-                char = chars[0]
-                if not AuthManager.enter_character(conn, char.id, login_data[2]):
-                    continue
-
-                time.sleep(0.5)
-                # Xả gói tin tồn
-                while conn.receive_message(timeout=0.05):
-                    pass
-
-                ok, data = cls.get_city_info(conn, target_id)
-                AuthManager.leave_character(conn)
-                return ok, data
-            except Exception as e:
-                logger.warning(f"Lỗi truy vấn thành với tài khoản {u}: {e}")
-                continue
-            finally:
-                if conn:
+                for acc_proxy in proxies_to_try:
+                    conn = None
                     try:
-                        conn.close()
-                    except Exception:
-                        pass
-                if acquired_proxy:
-                    FreeProxyManager.release_proxy(acquired_proxy)
+                        login_data, err = AuthManager.master_login(settings.master_host, settings.master_port, u, p, proxy=acc_proxy)
+                        if not login_data:
+                            is_fatal_cred = bool(err and any(k in err.lower() for k in ("sai tài khoản", "sai mật khẩu", "bị khóa", "không tồn tại")))
+                            if is_fatal_cred:
+                                break
+                            if acc_proxy in acquired_proxies:
+                                FreeProxyManager.mark_proxy_dead(acc_proxy)
+                            continue
+
+                        conn = AuthManager.connect_game_server(settings.game_host, settings.game_port, login_data[0], login_data[1], proxy=acc_proxy)
+                        if not conn:
+                            if acc_proxy in acquired_proxies:
+                                FreeProxyManager.mark_proxy_dead(acc_proxy)
+                            continue
+
+                        chars = AuthManager.fetch_character_list(conn)
+                        if not chars:
+                            break
+
+                        char = chars[0]
+                        if not AuthManager.enter_character(conn, char.id, login_data[2]):
+                            break
+
+                        time.sleep(0.5)
+                        # Xả gói tin tồn
+                        while conn.receive_message(timeout=0.05):
+                            pass
+
+                        ok, data = cls.get_city_info(conn, target_id)
+                        AuthManager.leave_character(conn)
+                        return ok, data
+                    except Exception as e:
+                        logger.warning(f"Lỗi truy vấn thành với tài khoản {u}: {e}")
+                        continue
+                    finally:
+                        if conn:
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+                        if acc_proxy in acquired_proxies:
+                            FreeProxyManager.release_proxy(acc_proxy)
+                            acquired_proxies.discard(acc_proxy)
+            finally:
+                for ap in list(acquired_proxies):
+                    FreeProxyManager.release_proxy(ap)
+                acquired_proxies.clear()
 
         return False, {"error": "Không thể kết nối đến máy chủ game qua proxy để lấy thông tin thành"}
 
@@ -211,58 +218,70 @@ class CityManager:
         u, p = acc[0], acc[1]
         if not proxy and len(acc) >= 3:
             proxy = acc[2]
-        acquired_proxy = None
-        if not proxy:
-            acquired_proxy = FreeProxyManager.acquire_proxy()
-            proxy = acquired_proxy
-        if not proxy:
+
+        proxies_to_try, acquired_proxies = FreeProxyManager.build_candidate_proxies(proxy, extra_count=2)
+        if not proxies_to_try:
             return False, "Hiện chưa có proxy sống khả dụng để vào thành (không dùng IP chính)", None
 
-        conn = None
+        last_fail_msg = f"Kết nối máy chủ game cho '{u}' thất bại"
         try:
-            login_data, err = AuthManager.master_login(settings.master_host, settings.master_port, u, p, proxy=proxy)
-            if not login_data:
-                if acquired_proxy:
-                    FreeProxyManager.mark_proxy_dead(acquired_proxy)
-                return False, f"Đăng nhập tài khoản '{u}' thất bại: {err}", None
-
-            conn = AuthManager.connect_game_server(settings.game_host, settings.game_port, login_data[0], login_data[1], proxy=proxy)
-            if not conn:
-                if acquired_proxy:
-                    FreeProxyManager.mark_proxy_dead(acquired_proxy)
-                return False, f"Kết nối máy chủ game cho '{u}' thất bại", None
-
-            chars = AuthManager.fetch_character_list(conn)
-            if not chars:
-                return False, f"Tài khoản '{u}' không có nhân vật nào", None
-
-            char = chars[0]
-            if not AuthManager.enter_character(conn, char.id, login_data[2]):
-                return False, f"Nhân vật '{char.name}' ({u}) không thể vào game", None
-
-            time.sleep(0.5)
-            while conn.receive_message(timeout=0.05):
-                pass
-
-            # 1. Lấy thông tin thành trước
-            ok_info, city_info = cls.get_city_info(conn, target_id)
-
-            # 2. Dịch chuyển vào thành
-            ok_enter, enter_msg = cls.enter_city(conn, target_id)
-
-            AuthManager.leave_character(conn)
-
-            if ok_enter:
-                return True, f"Nhân vật '{char.name}' (Cấp {char.level}) đã vào thành công Thành của ID {target_id}!", city_info if ok_info else None
-            else:
-                return False, f"Không thể vào thành: {enter_msg}", city_info if ok_info else None
-        except Exception as e:
-            return False, f"Lỗi ngoại lệ khi vào thành: {e}", None
-        finally:
-            if conn:
+            for cand_proxy in proxies_to_try:
+                conn = None
                 try:
-                    conn.close()
-                except Exception:
-                    pass
-            if acquired_proxy:
-                FreeProxyManager.release_proxy(acquired_proxy)
+                    login_data, err = AuthManager.master_login(settings.master_host, settings.master_port, u, p, proxy=cand_proxy)
+                    if not login_data:
+                        last_fail_msg = f"Đăng nhập tài khoản '{u}' thất bại: {err}"
+                        if err and any(k in err.lower() for k in ("sai tài khoản", "sai mật khẩu", "bị khóa", "không tồn tại")):
+                            return False, last_fail_msg, None
+                        if cand_proxy in acquired_proxies:
+                            FreeProxyManager.mark_proxy_dead(cand_proxy)
+                        continue
+
+                    conn = AuthManager.connect_game_server(settings.game_host, settings.game_port, login_data[0], login_data[1], proxy=cand_proxy)
+                    if not conn:
+                        if cand_proxy in acquired_proxies:
+                            FreeProxyManager.mark_proxy_dead(cand_proxy)
+                        last_fail_msg = f"Kết nối máy chủ game cho '{u}' thất bại"
+                        continue
+
+                    chars = AuthManager.fetch_character_list(conn)
+                    if not chars:
+                        return False, f"Tài khoản '{u}' không có nhân vật nào", None
+
+                    char = chars[0]
+                    if not AuthManager.enter_character(conn, char.id, login_data[2]):
+                        return False, f"Nhân vật '{char.name}' ({u}) không thể vào game", None
+
+                    time.sleep(0.5)
+                    while conn.receive_message(timeout=0.05):
+                        pass
+
+                    # 1. Lấy thông tin thành trước
+                    ok_info, city_info = cls.get_city_info(conn, target_id)
+
+                    # 2. Dịch chuyển vào thành
+                    ok_enter, enter_msg = cls.enter_city(conn, target_id)
+
+                    AuthManager.leave_character(conn)
+
+                    if ok_enter:
+                        return True, f"Nhân vật '{char.name}' (Cấp {char.level}) đã vào thành công Thành của ID {target_id}!", city_info if ok_info else None
+                    else:
+                        return False, f"Không thể vào thành: {enter_msg}", city_info if ok_info else None
+                except Exception as e:
+                    last_fail_msg = f"Lỗi ngoại lệ khi vào thành: {e}"
+                    continue
+                finally:
+                    if conn:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                    if cand_proxy in acquired_proxies:
+                        FreeProxyManager.release_proxy(cand_proxy)
+                        acquired_proxies.discard(cand_proxy)
+            return False, last_fail_msg, None
+        finally:
+            for ap in list(acquired_proxies):
+                FreeProxyManager.release_proxy(ap)
+            acquired_proxies.clear()

@@ -259,18 +259,9 @@ def group_identical_items(items_dict: Dict[int, Dict[str, Any]], item_ids: Set[i
 
 
 def _is_use_proxy_enabled() -> bool:
-    """Kiểm tra cấu hình use_proxy từ config_247.json (mặc định True)."""
-    try:
-        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        for cp in (os.path.join(base_dir, "config_247.json"), "config_247.json"):
-            if os.path.exists(cp):
-                import json
-                with open(cp, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                return bool(data.get("use_proxy", True))
-    except Exception:
-        pass
-    return True
+    """Kiểm tra cấu hình use_proxy từ FreeProxyManager (mặc định True)."""
+    from modules.free_proxy import FreeProxyManager
+    return FreeProxyManager.is_use_proxy_enabled()
 
 
 def assign_proxies_for_accounts(raw_accounts: List[Tuple[str, str, Optional[str]]]) -> List[Tuple[str, str, Optional[str]]]:
@@ -837,14 +828,25 @@ class WatcherWorker:
         )
         if not res:
             self.consecutive_failures += 1
+            err_str = str(err or "")
+            is_fatal_cred = any(k in err_str.lower() for k in ("sai tài khoản", "sai mật khẩu", "bị khóa", "không tồn tại"))
             print(f"\033[91m[ACC {self.idx}: {self.user} - LỖI ĐĂNG NHẬP (Lần {self.consecutive_failures})]\033[0m {err}", flush=True)
-            if self.consecutive_failures >= 5:
+            alert_threshold = 1 if is_fatal_cred else (5 if getattr(self, "use_direct_ip", False) else 15)
+            if self.consecutive_failures >= alert_threshold:
                 try:
                     from core.tele_notifier import TeleNotifier
-                    TeleNotifier.get_instance().send_error_alert(f"Lỗi Đăng Nhập Watcher (Acc {self.idx})", f"Tài khoản: {self.user}\nLỗi liên tiếp: {self.consecutive_failures} lần\nChi tiết: {err}", source=f"Watcher Acc {self.idx}", cooldown=300.0, dedup_key=f"watcher_{self.idx}_login")
+                    TeleNotifier.get_instance().send_error_alert(
+                        f"Lỗi Đăng Nhập Watcher (Acc {self.idx})",
+                        f"Tài khoản: {self.user}\nLỗi liên tiếp: {self.consecutive_failures} lần\nChi tiết: {err}",
+                        level="CRITICAL" if is_fatal_cred else "ERROR",
+                        source=f"Watcher Acc {self.idx}",
+                        cooldown=300.0,
+                        dedup_key=f"watcher_{self.idx}_login"
+                    )
                 except Exception:
                     pass
-            self._rotate_proxy()
+            if not is_fatal_cred:
+                self._rotate_proxy()
             return False
 
         ukey, session_id, login_setting = res
@@ -859,10 +861,17 @@ class WatcherWorker:
         if not conn:
             self.consecutive_failures += 1
             print(f"\033[91m[ACC {self.idx}: {self.user} - LỖI KẾT NỐI (Lần {self.consecutive_failures})]\033[0m Không thể kết nối tới Game Server!", flush=True)
-            if self.consecutive_failures >= 5:
+            alert_threshold = 5 if getattr(self, "use_direct_ip", False) else 15
+            if self.consecutive_failures >= alert_threshold:
                 try:
                     from core.tele_notifier import TeleNotifier
-                    TeleNotifier.get_instance().send_error_alert(f"Lỗi Kết Nối Server Watcher (Acc {self.idx})", f"Tài khoản: {self.user}\nLỗi liên tiếp: {self.consecutive_failures} lần\nKhông thể kết nối tới Game Server ({settings.game_host}:{settings.game_port})", source=f"Watcher Acc {self.idx}", cooldown=300.0, dedup_key=f"watcher_{self.idx}_conn")
+                    TeleNotifier.get_instance().send_error_alert(
+                        f"Lỗi Kết Nối Server Watcher (Acc {self.idx})",
+                        f"Tài khoản: {self.user}\nLỗi liên tiếp: {self.consecutive_failures} lần\nKhông thể kết nối tới Game Server ({settings.game_host}:{settings.game_port})",
+                        source=f"Watcher Acc {self.idx}",
+                        cooldown=300.0,
+                        dedup_key=f"watcher_{self.idx}_conn"
+                    )
                 except Exception:
                     pass
             self._rotate_proxy()
@@ -1461,16 +1470,12 @@ class WatcherWorker:
                     self.is_phone_active = False
 
                     reconnect_attempts += 1
-                    backoff = min(60.0, 3.0 * (1.8 ** min(reconnect_attempts - 1, 5)))
-                    time.sleep(backoff)
+                    if reconnect_attempts > 1:
+                        backoff = min(60.0, 3.0 * (1.8 ** min(reconnect_attempts - 2, 5)))
+                        time.sleep(backoff)
 
                     if not self.login_and_enter():
                         if reconnect_attempts >= 5:
-                            if not getattr(self, "use_direct_ip", False):
-                                print(f"\033[91m[ACC {self.idx}: {self.user}]\033[0m Đổi proxy do kết nối lại thất bại ({reconnect_attempts})...")
-                                self._rotate_proxy()
-                            else:
-                                print(f"\033[93m[ACC {self.idx}: {self.user}]\033[0m Kết nối lại bằng IP Chính ({reconnect_attempts})...")
                             reconnect_attempts = 0
                         continue
                     reconnect_attempts = 0
@@ -2432,19 +2437,14 @@ class MultiAccountMarketWatcher:
             prx_str = f" | Proxy: \033[95m{proxy}\033[0m" if proxy else (" | \033[93mChờ Proxy Pool\033[0m" if _is_use_proxy_enabled() else " | \033[92mIP Chính (Trực tiếp)\033[0m")
             print(f"  - [ACC {idx}: \033[92m{user}\033[0m] Vai trò: \033[96m{worker.get_role_display()}\033[0m{prx_str}")
 
-        print("\n\033[93m[KẾT NỐI]\033[0m Đang tiến hành đăng nhập các tài khoản vào game...")
+        print("\n\033[93m[KẾT NỐI]\033[0m Đang khởi chạy đồng thời các luồng đăng nhập vào game...")
 
         for worker in self.workers:
             worker.is_running = True
-            ok = worker.login_and_enter()
-            if not ok:
-                print(f"\033[93m[CẢNH BÁO]\033[0m Acc {worker.idx} ({worker.user}) đăng nhập thất bại, sẽ tự thử lại ngầm.")
-            time.sleep(1.0)
-
-        for worker in self.workers:
             t = threading.Thread(target=worker.run_worker_loop, daemon=True)
             worker.thread = t
             t.start()
+            time.sleep(0.4)
 
         print("\n\033[92m[THEO DÕI HOẠT ĐỘNG]\033[0m Tất cả tài khoản đã sẵn sàng! Đang quét chợ & trực chiến Lì Xì...\n")
 
@@ -2481,11 +2481,17 @@ class MultiAccountMarketWatcher:
         self.is_running = False
         self.clear_in_place_line()
 
+        from modules.free_proxy import FreeProxyManager
         for w in self.workers:
             w.is_running = False
             if w.conn:
                 try:
                     w.conn.close()
+                except Exception:
+                    pass
+            if not getattr(w, "use_direct_ip", False) and w.proxy:
+                try:
+                    FreeProxyManager.release_proxy(w.proxy)
                 except Exception:
                     pass
 

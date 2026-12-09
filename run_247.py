@@ -10,6 +10,7 @@ import time
 import json
 import signal
 import socket
+import random
 import html
 
 # Force IPv4 preference for getaddrinfo to bypass broken IPv6 routes to Telegram and external services
@@ -769,12 +770,13 @@ class PVTKMaster247:
                 server_reachable = True
             else:
                 with FreeProxyManager._lock:
-                    sample_proxies = list(FreeProxyManager._proxies[:3])
-                if len(sample_proxies) >= 3:
-                    any_ok = any(FreeProxyManager.test_proxy_alive(p, timeout=4.0) for p in sample_proxies)
+                    all_proxies = list(FreeProxyManager._proxies)
+                sample_proxies = random.sample(all_proxies, min(6, len(all_proxies))) if all_proxies else []
+                if len(sample_proxies) >= 5:
+                    any_ok = any(FreeProxyManager.test_proxy_alive(p, timeout=3.5) for p in sample_proxies)
                     server_reachable = True if any_ok else False
                     if not any_ok:
-                        last_err = f"Kiểm tra qua {len(sample_proxies)} proxy đều không tới được {g_host}:{g_port}"
+                        last_err = f"Kiểm tra qua {len(sample_proxies)} proxy ngẫu nhiên đều không tới được {g_host}:{g_port}"
         else:
             hc_sock = None
             try:

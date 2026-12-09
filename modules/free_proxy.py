@@ -6,6 +6,8 @@ if sys.platform == "win32":
     except Exception:
         pass
 
+import os
+import json
 import urllib.request
 import threading
 import random
@@ -13,6 +15,7 @@ import time
 import socket
 import select
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Optional, List, Set, Tuple
 
 from core.network import _connect_socks5
 from core.config import settings
@@ -508,6 +511,51 @@ class FreeProxyManager:
                     os.replace(tmp_acc, cls._accounts_file)
         except Exception:
             pass
+
+    @classmethod
+    def is_use_proxy_enabled(cls) -> bool:
+        """Đọc cờ use_proxy từ config_247.json (mặc định True)."""
+        try:
+            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            for cp in (os.path.join(base_dir, "config_247.json"), "config_247.json"):
+                if os.path.exists(cp):
+                    with open(cp, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    return bool(data.get("use_proxy", True))
+        except Exception:
+            pass
+        return True
+
+    @classmethod
+    def build_candidate_proxies(
+        cls,
+        preferred_proxy: Optional[str] = None,
+        extra_count: int = 2
+    ) -> Tuple[List[Optional[str]], Set[str]]:
+        """
+        Tạo danh sách proxy ứng viên để thử kết nối (không chứa None khi use_proxy=True).
+        Trả về (proxies_to_try, acquired_proxies) để caller giải phóng qua release_proxy().
+        """
+        clean_pref = str(preferred_proxy).strip() if preferred_proxy is not None else ""
+        if not clean_pref or clean_pref.lower() == "none":
+            clean_pref = ""
+
+        if not cls.is_use_proxy_enabled():
+            return ([clean_pref] if clean_pref else [None]), set()
+
+        proxies_to_try: List[Optional[str]] = []
+        acquired_proxies: Set[str] = set()
+        if clean_pref:
+            proxies_to_try.append(clean_pref)
+
+        for _ in range(max(0, int(extra_count))):
+            exclude = proxies_to_try[-1] if proxies_to_try else None
+            p_cand = cls.acquire_proxy(exclude_proxy=exclude)
+            if p_cand and p_cand not in proxies_to_try:
+                proxies_to_try.append(p_cand)
+                acquired_proxies.add(p_cand)
+
+        return proxies_to_try, acquired_proxies
 
     @classmethod
     def get_random_proxy(cls, exclude_proxy=None):

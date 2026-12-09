@@ -109,100 +109,95 @@ def run_test_silver_mail(
         username = acc[0]
         password = acc[1]
         acc_proxy = acc[4] if len(acc) >= 5 and acc[4] else (acc[2] if len(acc) >= 3 and acc[2] else None)
-        proxies_to_try = []
-        acquired_proxies = set()
-        if acc_proxy:
-            proxies_to_try.append(acc_proxy)
-        for _ in range(2):
-            p_cand = FreeProxyManager.acquire_proxy(exclude_proxy=proxies_to_try[-1] if proxies_to_try else None)
-            if p_cand and p_cand not in proxies_to_try:
-                proxies_to_try.append(p_cand)
-                acquired_proxies.add(p_cand)
+        proxies_to_try, acquired_proxies = FreeProxyManager.build_candidate_proxies(acc_proxy, extra_count=2)
 
         if not proxies_to_try:
             return False
 
-        for proxy in proxies_to_try:
-            if stop_event.is_set() or test_sent.is_set():
-                if proxy in acquired_proxies:
-                    FreeProxyManager.release_proxy(proxy)
-                return False
-            game_conn = None
-            try:
-                login_data, err = AuthManager.master_login(settings.master_host, settings.master_port, username, password, proxy=proxy)
-                if not login_data:
-                    if proxy in acquired_proxies:
-                        FreeProxyManager.mark_proxy_dead(proxy)
-                    continue
-                ukey, session_id, login_setting = login_data
-                game_conn = AuthManager.connect_game_server(settings.game_host, settings.game_port, ukey, session_id, proxy=proxy)
-                if not game_conn:
-                    if proxy in acquired_proxies:
-                        FreeProxyManager.mark_proxy_dead(proxy)
-                    continue
-                chars = AuthManager.fetch_character_list(game_conn)
-                if not chars:
-                    continue
-
-                for char in chars:
-                    if stop_event.is_set() or test_sent.is_set():
-                        break
-                    if str(char.id) == target_str or char.name == target_str:
+        try:
+            for proxy in proxies_to_try:
+                if stop_event.is_set() or test_sent.is_set():
+                    return False
+                game_conn = None
+                try:
+                    login_data, err = AuthManager.master_login(settings.master_host, settings.master_port, username, password, proxy=proxy)
+                    if not login_data:
+                        if proxy in acquired_proxies:
+                            FreeProxyManager.mark_proxy_dead(proxy)
+                        continue
+                    ukey, session_id, login_setting = login_data
+                    game_conn = AuthManager.connect_game_server(settings.game_host, settings.game_port, ukey, session_id, proxy=proxy)
+                    if not game_conn:
+                        if proxy in acquired_proxies:
+                            FreeProxyManager.mark_proxy_dead(proxy)
+                        continue
+                    chars = AuthManager.fetch_character_list(game_conn)
+                    if not chars:
                         continue
 
-                    enter_ok = False
-                    try:
-                        enter_ok = AuthManager.enter_character(game_conn, char.id, login_setting)
-                    except Exception:
-                        pass
-                    if not enter_ok:
-                        continue
+                    for char in chars:
+                        if stop_event.is_set() or test_sent.is_set():
+                            break
+                        if str(char.id) == target_str or char.name == target_str:
+                            continue
 
-                    silver = SilverSender.get_character_silver(game_conn)
-                    if silver >= 12:
-                        with found_lock:
-                            if test_sent.is_set():
+                        enter_ok = False
+                        try:
+                            enter_ok = AuthManager.enter_character(game_conn, char.id, login_setting)
+                        except Exception:
+                            pass
+                        if not enter_ok:
+                            continue
+
+                        silver = SilverSender.get_character_silver(game_conn)
+                        if silver >= 12:
+                            with found_lock:
+                                if test_sent.is_set():
+                                    try:
+                                        AuthManager.leave_character(game_conn)
+                                    except Exception:
+                                        pass
+                                    return False
+
+                                test_send = 1
+                                safe_print(f"  \033[92m[TÌM THẤY]\033[0m Nhân vật '{char.name}' (Acc: {username}) đang có {silver:,} Bạc. Đang gửi 1 Bạc test...")
+                                ok, msg_res = SilverSender.send_silver_mail(game_conn, target_str, test_send, content="Thư Test Bạc")
+
                                 try:
                                     AuthManager.leave_character(game_conn)
                                 except Exception:
                                     pass
-                                return False
 
-                            test_send = 1
-                            safe_print(f"  \033[92m[TÌM THẤY]\033[0m Nhân vật '{char.name}' (Acc: {username}) đang có {silver:,} Bạc. Đang gửi 1 Bạc test...")
-                            ok, msg_res = SilverSender.send_silver_mail(game_conn, target_str, test_send, content="Thư Test Bạc")
+                                if ok:
+                                    test_sent.set()
+                                    safe_print(f"  \033[92m[GỬI TEST THÀNH CÔNG]\033[0m Đã gửi 1 Bạc test đến '{target_str}'. Vui lòng kiểm tra!")
+                                    return True
+                                else:
+                                    safe_print(f"  \033[91m[GỬI TEST THẤT BẠI]\033[0m Lỗi: {msg_res}")
+                                    return False
 
-                            try:
-                                AuthManager.leave_character(game_conn)
-                            except Exception:
-                                pass
+                        try:
+                            AuthManager.leave_character(game_conn)
+                        except Exception:
+                            pass
 
-                            if ok:
-                                test_sent.set()
-                                safe_print(f"  \033[92m[GỬI TEST THÀNH CÔNG]\033[0m Đã gửi 1 Bạc test đến '{target_str}'. Vui lòng kiểm tra!")
-                                return True
-                            else:
-                                safe_print(f"  \033[91m[GỬI TEST THẤT BẠI]\033[0m Lỗi: {msg_res}")
-                                return False
-
-                    try:
-                        AuthManager.leave_character(game_conn)
-                    except Exception:
-                        pass
-
-                break # Acc login ok
-            except Exception:
-                continue
-            finally:
-                if game_conn:
-                    try:
-                        game_conn.close()
-                    except Exception:
-                        pass
-                if proxy in acquired_proxies:
-                    FreeProxyManager.release_proxy(proxy)
-                    acquired_proxies.discard(proxy)
-        return False
+                    break # Acc login ok
+                except Exception:
+                    continue
+                finally:
+                    if game_conn:
+                        try:
+                            game_conn.close()
+                        except Exception:
+                            pass
+                    if proxy in acquired_proxies:
+                        FreeProxyManager.release_proxy(proxy)
+                        acquired_proxies.discard(proxy)
+            return False
+        finally:
+            for ap in list(acquired_proxies):
+                FreeProxyManager.release_proxy(ap)
+            acquired_proxies.clear()
 
     eff_workers = min(len(accounts), max(3, max_workers))
     with ThreadPoolExecutor(max_workers=eff_workers) as executor:
