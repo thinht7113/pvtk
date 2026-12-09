@@ -715,20 +715,37 @@ def run_test_item_mail(
 
         username = acc[0]
         password = acc[1]
-        acc_proxy = acc[4] if len(acc) >= 5 and acc[4] else None
-        proxies_to_try = [acc_proxy, None] if acc_proxy else [None, FreeProxyManager.get_random_proxy()]
+        acc_proxy = acc[4] if len(acc) >= 5 and acc[4] else (acc[2] if len(acc) >= 3 and acc[2] else None)
+        proxies_to_try = []
+        acquired_proxies = set()
+        if acc_proxy:
+            proxies_to_try.append(acc_proxy)
+        for _ in range(2):
+            p_cand = FreeProxyManager.acquire_proxy(exclude_proxy=proxies_to_try[-1] if proxies_to_try else None)
+            if p_cand and p_cand not in proxies_to_try:
+                proxies_to_try.append(p_cand)
+                acquired_proxies.add(p_cand)
+
+        if not proxies_to_try:
+            return False
 
         for proxy in proxies_to_try:
             if stop_event.is_set() or test_sent.is_set():
+                if proxy in acquired_proxies:
+                    FreeProxyManager.release_proxy(proxy)
                 return False
             game_conn = None
             try:
                 login_data, err = AuthManager.master_login(settings.master_host, settings.master_port, username, password, proxy=proxy)
                 if not login_data:
+                    if proxy in acquired_proxies:
+                        FreeProxyManager.mark_proxy_dead(proxy)
                     continue
                 ukey, session_id, login_setting = login_data
                 game_conn = AuthManager.connect_game_server(settings.game_host, settings.game_port, ukey, session_id, proxy=proxy)
                 if not game_conn:
+                    if proxy in acquired_proxies:
+                        FreeProxyManager.mark_proxy_dead(proxy)
                     continue
                 chars = AuthManager.fetch_character_list(game_conn)
                 if not chars:
@@ -795,6 +812,9 @@ def run_test_item_mail(
                         game_conn.close()
                     except Exception:
                         pass
+                if proxy in acquired_proxies:
+                    FreeProxyManager.release_proxy(proxy)
+                    acquired_proxies.discard(proxy)
         return False
 
     eff_workers = min(len(accounts), max(3, max_workers))

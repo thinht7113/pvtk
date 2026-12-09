@@ -1374,7 +1374,7 @@ class TelegramBot:
                 f"🧪 <b>BẮT ĐẦU GỬI TEST 1 KNB TỪ CÁC ACC ĐOẠT LÌ XÌ</b>\n"
                 f"• Người nhận: <code>{target}</code>\n"
                 f"• Số lượng: <b>1 KNB / mỗi acc</b>\n"
-                f"<i>Đang gửi thư test qua IP chính trực tiếp...</i>",
+                f"<i>Đang gửi thư test qua kết nối Proxy của acc Lì Xì...</i>",
                 chat_id
             )
             def _on_test_done(report_msg: str, res_data: Optional[Dict[str, Any]] = None):
@@ -1415,7 +1415,7 @@ class TelegramBot:
             self.send_message(
                 f"🚀 <b>BẮT ĐẦU CHUYỂN TOÀN BỘ KNB TỪ CÁC ACC ĐOẠT LÌ XÌ</b>\n"
                 f"• Người nhận: <code>{target}</code>\n"
-                f"<i>Đang gửi thư chuyển KNB qua IP chính trực tiếp...</i>",
+                f"<i>Đang gửi thư chuyển KNB qua kết nối Proxy của acc Lì Xì...</i>",
                 chat_id
             )
             if hasattr(self.context, "send_knb_from_special_watchers"):
@@ -2382,7 +2382,8 @@ class TelegramBot:
                         if line and not line.startswith("#"):
                             parts = line.split("|") if "|" in line else line.split()
                             if len(parts) >= 2:
-                                accounts.append((parts[0].strip(), parts[1].strip()))
+                                prx = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else None
+                                accounts.append((parts[0].strip(), parts[1].strip(), prx))
             return accounts
         except Exception:
             return []

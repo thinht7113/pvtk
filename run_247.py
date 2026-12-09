@@ -452,20 +452,34 @@ class PVTKMaster247:
             special_user_set = {acc[0].strip().lower() for acc in raw_special}
             raw_online = [acc for acc in self.raw_accounts if acc[0].strip().lower() not in special_user_set]
 
-        # Acc Đặc Biệt: Luôn luôn kết nối trực tiếp IP Chính (proxy = None) để đoạt Lì Xì siêu tốc
-        self.special_accounts = [(acc[0], acc[1], None) for acc in raw_special]
+        # Cấu hình Proxy cho cả Acc Đặc Biệt và Acc Treo Online nếu use_proxy=True
+        use_proxy = bool(self.config.get("use_proxy", True))
+        if use_proxy:
+            if raw_special:
+                logger.info("Đang cấu hình Proxy cho các Acc Đặc Biệt (SGD / Nhân Vật / Lì Xì)...")
+                special_path = special_file if os.path.isabs(special_file) else os.path.join(BASE_DIR, special_file)
+                if os.path.exists(special_path):
+                    FreeProxyManager.set_accounts_file(special_path)
+                self.special_accounts = FreeProxyManager.assign_proxies_to_accounts(raw_special)
+            else:
+                self.special_accounts = []
 
-        # Các acc còn lại (Treo online nhận quà): Gán Proxy nếu use_proxy=True
-        if self.config.get("use_proxy", True) and raw_online:
-            logger.info("Đang cấu hình Proxy cho các tài khoản treo Online (dùng file proxies_good.txt)...")
-            FreeProxyManager.set_accounts_file(self.accounts_file)
-            self.online_reward_accounts = FreeProxyManager.assign_proxies_to_accounts(raw_online)
+            if raw_online:
+                logger.info("Đang cấu hình Proxy cho các tài khoản treo Online (dùng file proxies_good.txt)...")
+                FreeProxyManager.set_accounts_file(self.accounts_file)
+                self.online_reward_accounts = FreeProxyManager.assign_proxies_to_accounts(raw_online)
+            else:
+                self.online_reward_accounts = []
+
+            self.accounts = self.special_accounts + self.online_reward_accounts
+            logger.info(f"🌐 [PROXY] {len(self.special_accounts)} Acc Đặc Biệt ({special_file}): Theo dõi SGD + Sàn NV + Đoạt Lì Xì (Vận hành qua Proxy).")
+            logger.info(f"🌐 [PROXY] {len(self.online_reward_accounts)} Acc Treo Online Nhận Quà: Vận hành qua Proxy.")
         else:
+            self.special_accounts = [(acc[0], acc[1], acc[2] if len(acc) >= 3 else None) for acc in raw_special]
             self.online_reward_accounts = raw_online
-
-        self.accounts = self.special_accounts + self.online_reward_accounts
-        logger.info(f"⚡ [IP CHÍNH] {len(self.special_accounts)} Acc Đặc Biệt ({special_file}): Theo dõi SGD + Sàn NV + Đoạt Lì Xì (Cố định Tân Nguyệt Trấn, không dịch chuyển).")
-        logger.info(f"🌐 [PROXY] {len(self.online_reward_accounts)} Acc Treo Online Nhận Quà: Vận hành qua Proxy.")
+            self.accounts = self.special_accounts + self.online_reward_accounts
+            logger.info(f"⚡ [IP CHÍNH] {len(self.special_accounts)} Acc Đặc Biệt ({special_file}): Theo dõi SGD + Sàn NV + Đoạt Lì Xì.")
+            logger.info(f"⚡ [IP CHÍNH] {len(self.online_reward_accounts)} Acc Treo Online Nhận Quà.")
 
     def start(self):
         self._stopped = False
@@ -731,15 +745,54 @@ class PVTKMaster247:
         if not self.is_running:
             return
 
-        # === 1. Kiểm tra kết nối tới Máy chủ Game ===
+        # === 1. Kiểm tra kết nối tới Máy chủ Game (qua Proxy nếu use_proxy=True) ===
         srv_cfg = self.config.get("server", {})
         g_host = srv_cfg.get("game_host", "123.30.142.210")
         g_port = srv_cfg.get("game_port", 10000)
-        hc_sock = None
-        try:
-            hc_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            hc_sock.settimeout(5.0)
-            hc_sock.connect((g_host, g_port))
+        use_proxy = bool(self.config.get("use_proxy", True))
+
+        server_reachable: Optional[bool] = None
+        last_err: str = ""
+
+        if use_proxy:
+            watcher_online = 0
+            if self.special_watcher:
+                watcher_online = self.special_watcher.get_status().get("online_count", 0)
+            online_rt = 0
+            if self.online_reward_runner and hasattr(self.online_reward_runner, "get_realtime_online_count"):
+                try:
+                    online_rt = self.online_reward_runner.get_realtime_online_count()
+                except Exception:
+                    online_rt = 0
+
+            if watcher_online > 0 or online_rt > 0:
+                server_reachable = True
+            else:
+                with FreeProxyManager._lock:
+                    sample_proxies = list(FreeProxyManager._proxies[:3])
+                if len(sample_proxies) >= 3:
+                    any_ok = any(FreeProxyManager.test_proxy_alive(p, timeout=4.0) for p in sample_proxies)
+                    server_reachable = True if any_ok else False
+                    if not any_ok:
+                        last_err = f"Kiểm tra qua {len(sample_proxies)} proxy đều không tới được {g_host}:{g_port}"
+        else:
+            hc_sock = None
+            try:
+                hc_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                hc_sock.settimeout(5.0)
+                hc_sock.connect((g_host, g_port))
+                server_reachable = True
+            except Exception as e:
+                server_reachable = False
+                last_err = str(e)
+            finally:
+                if hc_sock is not None:
+                    try:
+                        hc_sock.close()
+                    except Exception:
+                        pass
+
+        if server_reachable is True:
             if self._server_unreachable:
                 self._server_unreachable = False
                 logger.info(f"Đã khôi phục kết nối thành công đến Game Server ({g_host}:{g_port}).")
@@ -749,23 +802,17 @@ class PVTKMaster247:
                         f"Máy chủ Game (<code>{g_host}:{g_port}</code>) đã mở lại bình thường.\n"
                         f"Bot đang tiếp tục chu trình tự động hóa 24/7."
                     )
-        except Exception as e:
+        elif server_reachable is False:
             if not self._server_unreachable:
                 self._server_unreachable = True
-                logger.error(f"Không thể kết nối đến Game Server ({g_host}:{g_port}): {e}")
+                logger.error(f"Không thể kết nối đến Game Server ({g_host}:{g_port}): {last_err}")
                 if self.telegram_bot:
                     self.telegram_bot.send_message(
                         f"⚠️ <b>[CẢNH BÁO MẤT KẾT NỐI GAME SERVER]</b>\n"
                         f"Không thể kết nối tới Server Game (<code>{g_host}:{g_port}</code>).\n"
-                        f"👉 <b>Nguyên nhân:</b> Game đang BẢO TRÌ hoặc mạng VPS bị gián đoạn.\n"
+                        f"👉 <b>Nguyên nhân:</b> Game đang BẢO TRÌ hoặc mạng/proxy bị gián đoạn.\n"
                         f"Bot sẽ tự động giữ phiên và tự kết nối lại ngay khi server mở lại!"
                     )
-        finally:
-            if hc_sock is not None:
-                try:
-                    hc_sock.close()
-                except Exception:
-                    pass
 
         # === 2. Kiểm tra SpecialWatcher (SGD/Nhân Vật/Lì Xì) ===
         if self.special_watcher and not self.special_watcher.is_running:
@@ -1259,21 +1306,22 @@ class PVTKMaster247:
             claimed_rewards_info = f"\n🎁 <b>Tổng mốc quà online nhận được:</b> <code>{total_mocs}</code> mốc"
 
         # Special accounts description dynamically adapted for 3 accounts (or special_total accounts)
+        mode_tag = "Proxy" if use_proxy else "IP Chính"
         if special_total == 3:
             special_desc = (
-                f"👀 <b>3 Acc Đặc Biệt (IP Chính):</b> <b>{special_online}/3</b> acc đang trực chiến\n"
+                f"👀 <b>3 Acc Đặc Biệt ({mode_tag}):</b> <b>{special_online}/3</b> acc đang trực chiến\n"
                 f"   • Acc 1 (thinht7113): Quét Sở Giao Dịch Vật Phẩm (SGD)\n"
                 f"   • Acc 2 (toilabaon): Quét Sở Nhân Vật\n"
                 f"   • Acc 3 (thinht7114): Chuyên Đoạt Lì Xì Kênh Thế Giới\n"
-                f"   • Cả 3 Acc: Đoạt Lì Xì (IP Chính cực nhanh) + Nhận Quà Online\n"
+                f"   • Cả 3 Acc: Đoạt Lì Xì ({mode_tag}) + Nhận Quà Online\n"
                 f"   🧧 <b>Tổng Vàng đã đoạt Lì Xì:</b> <b>+{won_gold:,} Vàng</b>"
             )
         else:
             special_desc = (
-                f"👀 <b>{special_total} Acc Đặc Biệt (IP Chính):</b> <b>{special_online}/{special_total}</b> acc đang trực chiến\n"
+                f"👀 <b>{special_total} Acc Đặc Biệt ({mode_tag}):</b> <b>{special_online}/{special_total}</b> acc đang trực chiến\n"
                 f"   • Acc 1: Quét Sở Giao Dịch Vật Phẩm (SGD)\n"
                 f"   • Acc 2: Quét Sở Nhân Vật\n"
-                f"   • Cả {special_total} Acc: Đoạt Lì Xì (IP Chính cực nhanh) + Nhận Quà Online\n"
+                f"   • Cả {special_total} Acc: Đoạt Lì Xì ({mode_tag}) + Nhận Quà Online\n"
                 f"   🧧 <b>Tổng Vàng đã đoạt Lì Xì:</b> <b>+{won_gold:,} Vàng</b>"
             )
 

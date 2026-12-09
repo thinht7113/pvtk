@@ -258,12 +258,31 @@ def group_identical_items(items_dict: Dict[int, Dict[str, Any]], item_ids: Set[i
     return list(groups.values())
 
 
+def _is_use_proxy_enabled() -> bool:
+    """Kiểm tra cấu hình use_proxy từ config_247.json (mặc định True)."""
+    try:
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for cp in (os.path.join(base_dir, "config_247.json"), "config_247.json"):
+            if os.path.exists(cp):
+                import json
+                with open(cp, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                return bool(data.get("use_proxy", True))
+    except Exception:
+        pass
+    return True
+
+
 def assign_proxies_for_accounts(raw_accounts: List[Tuple[str, str, Optional[str]]]) -> List[Tuple[str, str, Optional[str]]]:
     """
-    Cấu hình kết nối mạng cho các tài khoản:
-    - Sử dụng IP chính (trực tiếp, không qua Proxy) để đạt tốc độ giật Lì Xì tối đa và kết nối ổn định nhất.
-    - Chỉ dùng Proxy nếu người dùng cố ý nhập thông tin proxy ở cột 3 trong accountsNV.txt (dạng user|pass|ip:port).
+    Cấu hình kết nối mạng cho các tài khoản theo dõi:
+    - Nếu use_proxy=True (mặc định): tự động gán proxy SOCKS5 sống qua FreeProxyManager cho tất cả tài khoản chưa có proxy.
+    - Nếu use_proxy=False: chỉ giữ proxy cột 3 nếu có, ngược lại kết nối trực tiếp.
     """
+    if _is_use_proxy_enabled():
+        from modules.free_proxy import FreeProxyManager
+        return FreeProxyManager.assign_proxies_to_accounts(raw_accounts)
+
     assigned = []
     for user, pwd, proxy in raw_accounts:
         chosen_proxy = proxy.strip() if proxy and proxy.strip() else None
@@ -396,8 +415,9 @@ class WatcherWorker:
         self.idx = idx
         self.user = user
         self.pwd = pwd
-        self.proxy = proxy
-        self.use_direct_ip = (proxy is None or proxy == "" or proxy == "None")
+        clean_proxy = str(proxy).strip() if proxy is not None else ""
+        self.proxy = clean_proxy if (clean_proxy and clean_proxy.lower() != "none") else None
+        self.use_direct_ip = not _is_use_proxy_enabled()
         self.role = role
         self.manager = manager
 
@@ -745,14 +765,21 @@ class WatcherWorker:
     def _rotate_proxy(self):
         """Tự động đổi sang proxy mới khi gặp lỗi mạng."""
         if getattr(self, "use_direct_ip", False):
-            # Acc sử dụng IP chính trực tiếp, không bao giờ tự động gán proxy
+            # Chỉ giữ nguyên không proxy khi cấu hình use_proxy=False
             return
         try:
             from modules.free_proxy import FreeProxyManager
-            new_prx = FreeProxyManager.acquire_proxy(exclude_proxy=self.proxy)
-            if new_prx and new_prx != self.proxy:
-                print(f"[ACC {self.idx}: {self.user}] \033[93m[ĐỔI PROXY]\033[0m Chuyển sang proxy: {new_prx}")
+            old_prx = self.proxy
+            if old_prx:
+                FreeProxyManager.release_proxy(old_prx)
+                FreeProxyManager.mark_proxy_dead(old_prx)
+            new_prx = FreeProxyManager.acquire_proxy(exclude_proxy=old_prx)
+            if new_prx:
+                if new_prx != old_prx:
+                    print(f"[ACC {self.idx}: {self.user}] \033[93m[ĐỔI PROXY]\033[0m Chuyển sang proxy: {new_prx}")
                 self.proxy = new_prx
+            else:
+                self.proxy = None
         except Exception:
             pass
 
@@ -791,7 +818,14 @@ class WatcherWorker:
             print(f"[{time.strftime('%H:%M:%S')}] \033[93m[ACC {self.idx}: {self.user}]\033[0m Đang nhường phiên chơi trên điện thoại (còn {rem}s)...", flush=True)
             return False
 
-        proxy_desc = f"Proxy: {self.proxy}" if self.proxy else "IP Chính (Trực tiếp)"
+        if not getattr(self, "use_direct_ip", False) and not self.proxy:
+            self._rotate_proxy()
+            if not self.proxy:
+                self.consecutive_failures += 1
+                print(f"[{time.strftime('%H:%M:%S')}] \033[93m[ACC {self.idx}: {self.user}]\033[0m ⏳ Đang chờ proxy sống từ pool (không dùng IP chính)...", flush=True)
+                return False
+
+        proxy_desc = f"Proxy: {self.proxy}" if self.proxy else ("IP Chính (Trực tiếp)" if getattr(self, "use_direct_ip", False) else "Đang chờ Proxy")
         print(f"\033[96m[ACC {self.idx}: {self.user}]\033[0m Đang kết nối ({proxy_desc})...", flush=True)
 
         res, err = AuthManager.master_login(
@@ -2395,7 +2429,7 @@ class MultiAccountMarketWatcher:
             worker = WatcherWorker(idx, user, pwd, proxy, role, self)
             self.workers.append(worker)
 
-            prx_str = f" | Proxy: \033[95m{proxy}\033[0m" if proxy else " | \033[92mIP Chính (Trực tiếp)\033[0m"
+            prx_str = f" | Proxy: \033[95m{proxy}\033[0m" if proxy else (" | \033[93mChờ Proxy Pool\033[0m" if _is_use_proxy_enabled() else " | \033[92mIP Chính (Trực tiếp)\033[0m")
             print(f"  - [ACC {idx}: \033[92m{user}\033[0m] Vai trò: \033[96m{worker.get_role_display()}\033[0m{prx_str}")
 
         print("\n\033[93m[KẾT NỐI]\033[0m Đang tiến hành đăng nhập các tài khoản vào game...")

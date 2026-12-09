@@ -41,8 +41,20 @@ class SpecialWatcherManager:
                 telegram_bot=self.telegram_bot
             )
 
-            # Override load_accounts to return our top 3 accounts with direct IP (proxy = None)
-            self.watcher.load_accounts = lambda: [(acc[0], acc[1], None) for acc in self.accounts]
+            from modules.character_market_watcher import _is_use_proxy_enabled
+            from modules.free_proxy import FreeProxyManager
+
+            def _load_special_accounts():
+                accs = [
+                    (acc[0], acc[1], acc[2] if len(acc) >= 3 else None)
+                    for acc in self.accounts
+                ]
+                if _is_use_proxy_enabled() and any(not a[2] for a in accs):
+                    accs = FreeProxyManager.assign_proxies_to_accounts(accs)
+                    self.accounts = list(accs)
+                return accs
+
+            self.watcher.load_accounts = _load_special_accounts
 
             # Hook into on_luck_money_won to track total won gold and notify Telegram
             orig_on_luck = self.watcher.on_luck_money_won

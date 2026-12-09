@@ -136,18 +136,30 @@ class CityManager:
         if not accounts:
             return False, {"error": "Không có tài khoản nào được cấu hình để gửi truy vấn"}
 
-        # Thử lần lượt các tài khoản đầu tiên
+        from modules.free_proxy import FreeProxyManager
+
+        # Thử lần lượt các tài khoản đầu tiên (luôn đi qua Proxy)
         for acc in accounts[:3]:
             u, p = acc[0], acc[1]
             acc_proxy = acc[2] if len(acc) >= 3 and not proxy else proxy
+            acquired_proxy = None
+            if not acc_proxy:
+                acquired_proxy = FreeProxyManager.acquire_proxy()
+                acc_proxy = acquired_proxy
+            if not acc_proxy:
+                continue
             conn = None
             try:
                 login_data, err = AuthManager.master_login(settings.master_host, settings.master_port, u, p, proxy=acc_proxy)
                 if not login_data:
+                    if acquired_proxy:
+                        FreeProxyManager.mark_proxy_dead(acquired_proxy)
                     continue
 
                 conn = AuthManager.connect_game_server(settings.game_host, settings.game_port, login_data[0], login_data[1], proxy=acc_proxy)
                 if not conn:
+                    if acquired_proxy:
+                        FreeProxyManager.mark_proxy_dead(acquired_proxy)
                     continue
 
                 chars = AuthManager.fetch_character_list(conn)
@@ -175,14 +187,18 @@ class CityManager:
                         conn.close()
                     except Exception:
                         pass
+                if acquired_proxy:
+                    FreeProxyManager.release_proxy(acquired_proxy)
 
-        return False, {"error": "Không thể kết nối đến máy chủ game để lấy thông tin thành"}
+        return False, {"error": "Không thể kết nối đến máy chủ game qua proxy để lấy thông tin thành"}
 
     @classmethod
     def run_enter_city_single(cls, target_str: str, accounts: List[Tuple[str, str]], account_index: int = 0, proxy: Optional[str] = None) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """
         Thực hiện vào thành cho 1 tài khoản chỉ định để kiểm tra trực tiếp.
         """
+        from modules.free_proxy import FreeProxyManager
+
         target_id = cls.parse_target_id(target_str)
         if not target_id:
             return False, f"ID mục tiêu '{target_str}' không hợp lệ", None
@@ -195,15 +211,25 @@ class CityManager:
         u, p = acc[0], acc[1]
         if not proxy and len(acc) >= 3:
             proxy = acc[2]
+        acquired_proxy = None
+        if not proxy:
+            acquired_proxy = FreeProxyManager.acquire_proxy()
+            proxy = acquired_proxy
+        if not proxy:
+            return False, "Hiện chưa có proxy sống khả dụng để vào thành (không dùng IP chính)", None
 
         conn = None
         try:
             login_data, err = AuthManager.master_login(settings.master_host, settings.master_port, u, p, proxy=proxy)
             if not login_data:
+                if acquired_proxy:
+                    FreeProxyManager.mark_proxy_dead(acquired_proxy)
                 return False, f"Đăng nhập tài khoản '{u}' thất bại: {err}", None
 
             conn = AuthManager.connect_game_server(settings.game_host, settings.game_port, login_data[0], login_data[1], proxy=proxy)
             if not conn:
+                if acquired_proxy:
+                    FreeProxyManager.mark_proxy_dead(acquired_proxy)
                 return False, f"Kết nối máy chủ game cho '{u}' thất bại", None
 
             chars = AuthManager.fetch_character_list(conn)
@@ -238,3 +264,5 @@ class CityManager:
                     conn.close()
                 except Exception:
                     pass
+            if acquired_proxy:
+                FreeProxyManager.release_proxy(acquired_proxy)
