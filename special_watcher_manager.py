@@ -9,16 +9,33 @@ Special Watcher Manager for the top 5 accounts in PVTK 24/7 Automation.
 import threading
 from typing import List, Tuple, Dict, Any, Optional
 
+from core.config import settings
+from core.server_maintenance import ServerMaintenanceManager
 from modules.character_market_watcher import MultiAccountMarketWatcher
 
 class SpecialWatcherManager:
-    def __init__(self, accounts: List[Tuple], telegram_bot=None):
+    def __init__(
+        self,
+        accounts: List[Tuple],
+        telegram_bot=None,
+        game_host: Optional[str] = None,
+        game_port: Optional[int] = None,
+        master_host: Optional[str] = None,
+        master_port: Optional[int] = None,
+        server_name: Optional[str] = None,
+    ):
         self.accounts = list(accounts)
         self.telegram_bot = telegram_bot
+        self.game_host = str(game_host or settings.game_host).strip()
+        self.game_port = int(game_port if game_port is not None else settings.game_port)
+        self.master_host = str(master_host or settings.master_host).strip()
+        self.master_port = int(master_port if master_port is not None else settings.master_port)
+        self.server_name = str(server_name or settings.game_server_name).strip()
         self.watcher: Optional[MultiAccountMarketWatcher] = None
         self.thread: Optional[threading.Thread] = None
         self.is_running = False
         self.total_won_gold = 0
+        self._maint_token: Optional[int] = None
 
     def start(self):
         if self.is_running:
@@ -26,6 +43,16 @@ class SpecialWatcherManager:
         if not self.accounts:
             print("[SPECIAL WATCHER] Không có tài khoản nào cho các acc đặc biệt.")
             return
+        if ServerMaintenanceManager.is_server_in_maintenance(self.game_host, self.game_port):
+            print(f"[SPECIAL WATCHER] Máy chủ {self.server_name} ({self.game_host}:{self.game_port}) đang bảo trì, bỏ qua khởi động.")
+            return
+
+        ServerMaintenanceManager.unregister_stop_callback(self._maint_token)
+        self._maint_token = ServerMaintenanceManager.register_stop_callback(
+            self.game_host,
+            self.game_port,
+            lambda _sk, _reason: self.stop(timeout=2.0),
+        )
 
         self.is_running = True
         self.thread = threading.Thread(target=self._run_watcher, daemon=True, name="SpecialWatcherThread")
@@ -38,7 +65,12 @@ class SpecialWatcherManager:
                 accounts_file="accountsNV.txt",
                 storage_char_file="storage/market_characters.json",
                 storage_item_file="storage/market_items.json",
-                telegram_bot=self.telegram_bot
+                telegram_bot=self.telegram_bot,
+                game_host=self.game_host,
+                game_port=self.game_port,
+                master_host=self.master_host,
+                master_port=self.master_port,
+                server_name=self.server_name,
             )
 
             from modules.character_market_watcher import _is_use_proxy_enabled
@@ -75,16 +107,12 @@ class SpecialWatcherManager:
 
     def stop(self, timeout: float = 5.0):
         self.is_running = False
-        if self.watcher:
-            self.watcher.is_running = False
-            for w in self.watcher.workers:
-                w.is_running = False
-                try:
-                    if w.conn:
-                        w.conn.close()
-                except Exception:
-                    pass
-        if self.thread and self.thread.is_alive():
+        ServerMaintenanceManager.unregister_stop_callback(self._maint_token)
+        self._maint_token = None
+        watcher = self.watcher
+        if watcher:
+            watcher.stop()
+        if self.thread and self.thread is not threading.current_thread() and self.thread.is_alive():
             try:
                 self.thread.join(timeout=timeout)
             except Exception:

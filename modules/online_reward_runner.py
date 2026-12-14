@@ -74,6 +74,7 @@ def extract_reward_items(data: bytes) -> List[str]:
 
 
 
+from core.server_maintenance import ServerMaintenanceManager, normalize_server_key
 from modules.base_runner import CharacterLoopRunner
 
 class OnlineRewardRunner(CharacterLoopRunner):
@@ -125,6 +126,7 @@ class OnlineRewardRunner(CharacterLoopRunner):
             max_retries=max_retries,
             proxy_rotation=proxy_rotation,
             max_workers=max_workers,
+            stop_event=stop_event,
         )
         self.auto_cycle_characters = auto_cycle_characters
         self.slot_choice = slot_choice
@@ -154,6 +156,7 @@ class OnlineRewardRunner(CharacterLoopRunner):
 
         # Quản lý toàn bộ active connection sockets để đóng dứt điểm khi dừng/relogin
         self.active_connections: Dict[str, Any] = {}
+        self.active_conn_servers: Dict[str, str] = {}
         self.active_connections_lock = threading.Lock()
 
     @staticmethod
@@ -164,27 +167,56 @@ class OnlineRewardRunner(CharacterLoopRunner):
             except Exception:
                 pass
 
-    def register_connection(self, username: str, conn):
+    def register_connection(self, username: str, conn, server_key: Optional[str] = None):
         if conn is None:
             self.unregister_connection(username)
             return
-        if self.stop_event.is_set():
+        if server_key:
+            self._server_stop_events.setdefault(server_key, threading.Event())
+        if self.stop_event.is_set() or (server_key and server_key in self._server_stop_events and self._server_stop_events[server_key].is_set()):
             self._safe_close_conn(conn)
             return
         with self.active_connections_lock:
             prev = self.active_connections.get(username)
             self.active_connections[username] = conn
+            if server_key:
+                self.active_conn_servers[username] = server_key
         if prev is not None and prev is not conn:
             self._safe_close_conn(prev)
 
     def unregister_connection(self, username: str):
         with self.active_connections_lock:
             self.active_connections.pop(username, None)
+            self.active_conn_servers.pop(username, None)
+
+    def close_connections_for_server(self, server_key: str):
+        with self.active_connections_lock:
+            target_users = [
+                u for u, sk in self.active_conn_servers.items()
+                if sk == server_key
+            ]
+            conns = []
+            for u in target_users:
+                c = self.active_connections.pop(u, None)
+                self.active_conn_servers.pop(u, None)
+                if c is not None:
+                    conns.append(c)
+        for conn in conns:
+            self._safe_close_conn(conn)
+
+    def stop_server(self, game_host_or_key: str, game_port: Optional[int] = None):
+        if game_port is None and ":" in str(game_host_or_key):
+            s_key = str(game_host_or_key).strip().lower()
+        else:
+            s_key = normalize_server_key(game_host_or_key, game_port)
+        self.close_connections_for_server(s_key)
+        super().stop_server(s_key)
 
     def close_all_connections(self):
         with self.active_connections_lock:
             conns = list(self.active_connections.values())
             self.active_connections.clear()
+            self.active_conn_servers.clear()
         for conn in conns:
             try:
                 conn.close()
@@ -893,13 +925,26 @@ class OnlineRewardRunner(CharacterLoopRunner):
         all_chars: Optional[List[CharacterInfo]] = None,
         thread_tag: str = "",
         standby_mode: bool = False,
-        active_date: str = ""
+        active_date: str = "",
+        server_info: Optional[Tuple[str, int, str, int, str]] = None,
     ) -> Tuple[Any, PVTKConnection, CharacterInfo]:
         """
         Keeps character online, claims rewards when ready until finished for today.
         If standby_mode is True, keeps character connected in game 24/7 without disconnecting.
         Returns: (True/False/'DATE_CHANGED', active_game_conn, current_character)
         """
+        if server_info:
+            g_host, g_port, m_host, m_port, s_name = server_info
+        else:
+            g_host, g_port, m_host, m_port, s_name = (
+                settings.game_host,
+                int(settings.game_port),
+                settings.master_host,
+                int(settings.master_port),
+                settings.game_server_name,
+            )
+        server_key = normalize_server_key(g_host, g_port)
+
         last_heartbeat = 0.0
         next_claim_time = 0.0  # Check immediately on enter
         reconnect_attempts = 0
@@ -909,19 +954,19 @@ class OnlineRewardRunner(CharacterLoopRunner):
         chars_to_check = all_chars if all_chars else [char]
 
         # Tự động rút thưởng hoặc vấn đáp luân phiên 3 nhân vật nếu đến giờ và chưa hoàn thành hôm nay
-        if self.is_any_lottery_due(chars_to_check, username):
+        if self.is_any_lottery_due(chars_to_check, username) and not self.is_server_stopped(g_host, g_port):
             active_conn, char, login_setting = self.execute_account_lottery_rotation(
                 active_conn, char, chars_to_check, login_setting, dev, username, password, proxy, thread_tag or char_tag
             )
             char_tag = f"{thread_tag} [{char.name}]" if thread_tag else f"[{char.name}]"
 
-        if self.is_any_quiz_due(chars_to_check, username):
+        if self.is_any_quiz_due(chars_to_check, username) and not self.is_server_stopped(g_host, g_port):
             active_conn, char, login_setting = self.execute_account_quiz_rotation(
                 active_conn, char, chars_to_check, login_setting, dev, username, password, proxy, thread_tag or char_tag
             )
             char_tag = f"{thread_tag} [{char.name}]" if thread_tag else f"[{char.name}]"
 
-        while not self.stop_event.is_set():
+        while not self.is_server_stopped(g_host, g_port):
             # Check connection
             if not active_conn or not active_conn.is_connected:
                 self.mark_account_disconnected(username)
@@ -929,10 +974,10 @@ class OnlineRewardRunner(CharacterLoopRunner):
                 active_conn = None
                 if reconnect_attempts >= 10:
                     self.log(f"{char_tag} \033[91m[LỖI MẠNG]\033[0m Mất kết nối nhiều lần, chờ 10s rồi thử lại...")
-                    if self.stop_event.wait(timeout=10.0):
+                    if self._wait_for_server_interruptible(10.0, g_host, g_port):
                         break
                     reconnect_attempts = 0
-                if self.stop_event.is_set():
+                if self.is_server_stopped(g_host, g_port):
                     break
                 self.log(f"{char_tag} \033[93m[KẾT NỐI LẠI]\033[0m Mất kết nối, đang đăng nhập lại (Lần {reconnect_attempts + 1}/10)...")
                 
@@ -951,21 +996,22 @@ class OnlineRewardRunner(CharacterLoopRunner):
                     else:
                         proxy = None
                         reconnect_attempts += 1
-                        if self.stop_event.wait(timeout=5.0):
+                        if self._wait_for_server_interruptible(5.0, g_host, g_port):
                             break
                         continue
                         
-                if self.stop_event.wait(timeout=1.0):
+                if self._wait_for_server_interruptible(1.0, g_host, g_port):
                     break
                 new_conn, new_login = AuthManager.reconnect_game_session(
-                    settings.game_host, settings.game_port,
-                    settings.master_host, settings.master_port,
+                    g_host, g_port,
+                    m_host, m_port,
                     username, password, proxy=proxy
                 )
-                if self.stop_event.is_set():
+                if self.is_server_stopped(g_host, g_port):
                     self._safe_close_conn(new_conn)
                     break
                 if new_conn:
+                    ServerMaintenanceManager.record_connection_success(g_host, g_port)
                     active_conn = new_conn
                     login_setting = new_login
                     enter_ok = False
@@ -976,7 +1022,7 @@ class OnlineRewardRunner(CharacterLoopRunner):
 
                     if enter_ok:
                         self.mark_account_connected(username)
-                        self.register_connection(username, active_conn)
+                        self.register_connection(username, active_conn, server_key=server_key)
                         reconnect_attempts = 0
                         next_claim_time = 0.0
                         if self.is_any_lottery_due(chars_to_check, username):
@@ -990,11 +1036,23 @@ class OnlineRewardRunner(CharacterLoopRunner):
                             )
                             char_tag = f"{thread_tag} [{char.name}]" if thread_tag else f"[{char.name}]"
                     else:
+                        enter_err = getattr(active_conn, "last_enter_error", "")
+                        if enter_err:
+                            ServerMaintenanceManager.report_explicit_maintenance(g_host, g_port, reason=enter_err, master_host=m_host, master_port=m_port, server_name=s_name)
                         self._safe_close_conn(active_conn)
                         active_conn = None
                         reconnect_attempts += 1
                         continue
                 else:
+                    ServerMaintenanceManager.record_connection_failure(
+                        g_host, g_port,
+                        proxy=proxy,
+                        master_host=m_host,
+                        master_port=m_port,
+                        server_name=s_name,
+                        master_ok=False,
+                        use_proxy=self.proxy_rotation,
+                    )
                     if proxy:
                         from modules.free_proxy import FreeProxyManager
                         FreeProxyManager.mark_proxy_dead(proxy)
@@ -1098,6 +1156,9 @@ class OnlineRewardRunner(CharacterLoopRunner):
         username = task[2]
         password = task[3]
         proxy = task[4] if len(task) >= 5 else None
+        server_info = self._get_task_server_info(task)
+        g_host, g_port, m_host, m_port, s_name = server_info
+        server_key = normalize_server_key(g_host, g_port)
 
         active_conn = game_conn
 
@@ -1153,7 +1214,7 @@ class OnlineRewardRunner(CharacterLoopRunner):
 
             current_active_date = datetime.now(VN_TZ).strftime("%Y-%m-%d")
 
-            while not self.stop_event.is_set():
+            while not self.is_server_stopped(g_host, g_port):
                 today_vn = datetime.now(VN_TZ).strftime("%Y-%m-%d")
                 if today_vn != current_active_date:
                     self.log(f"{thread_tag} 🌅 [NGÀY MỚI {today_vn}] Reset mốc nhận quà ngày mới cho toàn bộ nhân vật!")
@@ -1181,10 +1242,15 @@ class OnlineRewardRunner(CharacterLoopRunner):
                         pass
                         
                     if not enter_ok:
+                        enter_err = getattr(active_conn, "last_enter_error", "")
+                        if enter_err and ServerMaintenanceManager.report_explicit_maintenance(g_host, g_port, reason=enter_err, master_host=m_host, master_port=m_port, server_name=s_name):
+                            self._safe_close_conn(active_conn)
+                            active_conn = None
+                            break
                         self.log(f"{char_tag} \033[93m[KẾT NỐI LẠI PHIÊN]\033[0m Kết nối cũ bị ngắt khi đổi NV, đang kết nối lại phiên game...")
                         self._safe_close_conn(active_conn)
                         active_conn = None
-                        if self.stop_event.wait(timeout=1.0):
+                        if self._wait_for_server_interruptible(1.0, g_host, g_port):
                             break
                         if self.proxy_rotation and not proxy:
                             from modules.free_proxy import FreeProxyManager
@@ -1195,25 +1261,41 @@ class OnlineRewardRunner(CharacterLoopRunner):
                             new_conn, new_login = None, 0
                         else:
                             new_conn, new_login = AuthManager.reconnect_game_session(
-                                settings.game_host, settings.game_port,
-                                settings.master_host, settings.master_port,
+                                g_host, g_port,
+                                m_host, m_port,
                                 username, password, proxy=proxy
                             )
-                        if self.stop_event.is_set():
+                        if self.is_server_stopped(g_host, g_port):
                             self._safe_close_conn(new_conn)
                             break
                         if new_conn:
+                            ServerMaintenanceManager.record_connection_success(g_host, g_port)
                             active_conn = new_conn
-                            self.register_connection(username, active_conn)
+                            self.register_connection(username, active_conn, server_key=server_key)
                             login_setting = new_login
                             try:
                                 enter_ok = AuthManager.enter_character(active_conn, char.id, login_setting, device_id=dev["android_id"], char_info=char)
                             except Exception:
                                 enter_ok = False
                             if not enter_ok:
+                                enter_err2 = getattr(active_conn, "last_enter_error", "")
+                                if enter_err2:
+                                    ServerMaintenanceManager.report_explicit_maintenance(g_host, g_port, reason=enter_err2, master_host=m_host, master_port=m_port, server_name=s_name)
                                 self._safe_close_conn(active_conn)
                                 active_conn = None
                         if not new_conn or not enter_ok:
+                            if not new_conn:
+                                ServerMaintenanceManager.record_connection_failure(
+                                    g_host, g_port,
+                                    proxy=proxy,
+                                    master_host=m_host,
+                                    master_port=m_port,
+                                    server_name=s_name,
+                                    master_ok=False,
+                                    use_proxy=self.proxy_rotation,
+                                )
+                            if self.is_server_stopped(g_host, g_port):
+                                break
                             # Proxy có thể đã die, thử đổi proxy từ FreeProxyManager (không fallback IP Chính)
                             if self.proxy_rotation:
                                 try:
@@ -1228,16 +1310,17 @@ class OnlineRewardRunner(CharacterLoopRunner):
                                         FreeProxyManager.save_proxy_for_account(username, password, proxy)
                                         self.log(f"{char_tag} 🔄 Đổi sang proxy mới ({proxy}) để kết nối lại...")
                                         new_conn, new_login = AuthManager.reconnect_game_session(
-                                            settings.game_host, settings.game_port,
-                                            settings.master_host, settings.master_port,
+                                            g_host, g_port,
+                                            m_host, m_port,
                                             username, password, proxy=proxy
                                         )
-                                        if self.stop_event.is_set():
+                                        if self.is_server_stopped(g_host, g_port):
                                             self._safe_close_conn(new_conn)
                                             break
                                         if new_conn:
+                                            ServerMaintenanceManager.record_connection_success(g_host, g_port)
                                             active_conn = new_conn
-                                            self.register_connection(username, active_conn)
+                                            self.register_connection(username, active_conn, server_key=server_key)
                                             login_setting = new_login
                                             try:
                                                 enter_ok = AuthManager.enter_character(active_conn, char.id, login_setting, device_id=dev["android_id"], char_info=char)
@@ -1246,23 +1329,33 @@ class OnlineRewardRunner(CharacterLoopRunner):
                                             if not enter_ok:
                                                 self._safe_close_conn(active_conn)
                                                 active_conn = None
+                                        else:
+                                            ServerMaintenanceManager.record_connection_failure(
+                                                g_host, g_port,
+                                                proxy=proxy,
+                                                master_host=m_host,
+                                                master_port=m_port,
+                                                server_name=s_name,
+                                                master_ok=False,
+                                                use_proxy=self.proxy_rotation,
+                                            )
                                 except Exception as e_px:
                                     self.log(f"{char_tag} Lỗi xoay proxy: {e_px}")
 
                     if not enter_ok:
                         self._safe_close_conn(active_conn)
                         active_conn = None
-                        if self.stop_event.is_set():
+                        if self.is_server_stopped(g_host, g_port):
                             break
                         self.log(f"{char_tag} \033[91m[VÀO GAME THẤT BẠI]\033[0m Lỗi kết nối nhân vật '{char.name}', thử lại sau 3s...")
                         self.char_status_summary_global[username][char.name] = "Lỗi vào game (Thử lại)"
-                        if self.stop_event.wait(timeout=3.0):
+                        if self._wait_for_server_interruptible(3.0, g_host, g_port):
                             break
                         continue
 
                     self.log(f"{char_tag} \033[92m[VÀO GAME THÀNH CÔNG]\033[0m Vị trí: \033[96m{char.map_name}\033[0m. Đang theo dõi nhận quà...")
                     self.mark_account_connected(username)
-                    self.register_connection(username, active_conn)
+                    self.register_connection(username, active_conn, server_key=server_key)
                     
                     claimed_count = self.char_rewards_claimed_global[username].get(char.id, 0)
                     self.char_status_summary_global[username][char.name] = f"Đang treo ({claimed_count} mốc)"
@@ -1271,9 +1364,10 @@ class OnlineRewardRunner(CharacterLoopRunner):
                     res_status, active_conn, last_active_char = self.afk_character_loop(
                         active_conn, char, login_setting, dev, username, password, proxy, char_tag,
                         all_chars=characters, thread_tag=thread_tag,
-                        standby_mode=False, active_date=current_active_date
+                        standby_mode=False, active_date=current_active_date,
+                        server_info=server_info,
                     )
-                    self.register_connection(username, active_conn)
+                    self.register_connection(username, active_conn, server_key=server_key)
 
                     if res_status == "DATE_CHANGED":
                         finished_char_ids.clear()
@@ -1311,8 +1405,12 @@ class OnlineRewardRunner(CharacterLoopRunner):
                     account_result["completed"] = True
                     break
 
-            account_result["completed"] = not self.stop_event.is_set()
-            account_result["error"] = "" if not self.stop_event.is_set() else "Dừng bởi người dùng"
+            account_result["completed"] = not self.is_server_stopped(g_host, g_port)
+            account_result["error"] = (
+                "Máy chủ đang bảo trì"
+                if ServerMaintenanceManager.is_server_in_maintenance(g_host, g_port)
+                else ("" if not self.stop_event.is_set() else "Dừng bởi người dùng")
+            )
 
         finally:
             self.unregister_connection(username)

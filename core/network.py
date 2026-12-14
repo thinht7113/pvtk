@@ -11,7 +11,7 @@ from core.message import Message
 import base64
 import threading
 import weakref
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Tuple
 from core.message import Message
 
 active_connections: "weakref.WeakSet[PVTKConnection]" = weakref.WeakSet()
@@ -100,8 +100,18 @@ def parse_proxy_string(proxy_str: str) -> Dict[str, Any]:
     }
 
 
-def _connect_socks5(sock: socket.socket, target_host: str, target_port: int, user: str = None, password: str = None) -> bool:
-    """Performs SOCKS5 RFC 1928 / RFC 1929 Handshake on socket."""
+def _connect_socks5_with_reply(
+    sock: socket.socket,
+    target_host: str,
+    target_port: int,
+    user: str = None,
+    password: str = None,
+) -> Tuple[bool, int, bool]:
+    """
+    Performs SOCKS5 RFC 1928 / RFC 1929 Handshake on socket.
+    Returns `(success, reply_code, proxy_responded)` where `proxy_responded=True`
+    means the proxy itself answered the SOCKS5 greeting & CONNECT reply.
+    """
     # 1. Greeting
     if user and password:
         sock.sendall(b"\x05\x02\x00\x02")  # Supports No Auth (0x00) and User/Pass (0x02)
@@ -110,21 +120,21 @@ def _connect_socks5(sock: socket.socket, target_host: str, target_port: int, use
 
     resp = sock.recv(2)
     if not resp or len(resp) < 2 or resp[0] != 0x05:
-        return False
+        return False, -1, False
 
     auth_method = resp[1]
     if auth_method == 0x02:  # User/Pass auth required
         if not user or not password:
-            return False
+            return False, -1, True
         u_bytes = user.encode("utf-8")
         p_bytes = password.encode("utf-8")
         auth_req = b"\x01" + bytes([len(u_bytes)]) + u_bytes + bytes([len(p_bytes)]) + p_bytes
         sock.sendall(auth_req)
         auth_resp = sock.recv(2)
         if not auth_resp or len(auth_resp) < 2 or auth_resp[1] != 0x00:
-            return False
+            return False, -1, True
     elif auth_method != 0x00:
-        return False
+        return False, -1, True
 
     # 2. Connect Command (RFC 1928)
     try:
@@ -136,9 +146,43 @@ def _connect_socks5(sock: socket.socket, target_host: str, target_port: int, use
 
     sock.sendall(req)
     resp = sock.recv(10)
-    if not resp or len(resp) < 4 or resp[0] != 0x05 or resp[1] != 0x00:
-        return False
-    return True
+    if not resp or len(resp) < 4 or resp[0] != 0x05:
+        return False, -1, True
+    rep = int(resp[1])
+    return (rep == 0x00), rep, True
+
+
+def _connect_socks5(sock: socket.socket, target_host: str, target_port: int, user: str = None, password: str = None) -> bool:
+    """Performs SOCKS5 RFC 1928 / RFC 1929 Handshake on socket."""
+    ok, _rep, _responded = _connect_socks5_with_reply(sock, target_host, target_port, user=user, password=password)
+    return ok
+
+
+def probe_socks5_target(proxy_str: str, target_host: str, target_port: int, timeout: float = 3.5) -> Tuple[bool, int, bool]:
+    """
+    Tests whether `proxy_str` can connect to `target_host:target_port`.
+    Returns `(ok, reply_code, proxy_alive)`.
+    """
+    if not proxy_str:
+        return False, -1, False
+    sock = None
+    try:
+        p_info = parse_proxy_string(proxy_str)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((p_info["host"], int(p_info["port"])))
+        if p_info["proto"] == "http":
+            ok = _connect_http_tunnel(sock, target_host, target_port, p_info["user"], p_info["password"])
+            return ok, (0 if ok else -1), True
+        return _connect_socks5_with_reply(sock, target_host, target_port, p_info["user"], p_info["password"])
+    except Exception:
+        return False, -1, False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
 
 def _connect_http_tunnel(sock: socket.socket, target_host: str, target_port: int, user: str = None, password: str = None) -> bool:

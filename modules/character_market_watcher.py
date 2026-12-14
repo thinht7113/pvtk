@@ -758,6 +758,8 @@ class WatcherWorker:
         if getattr(self, "use_direct_ip", False):
             # Chỉ giữ nguyên không proxy khi cấu hình use_proxy=False
             return
+        if self.manager and hasattr(self.manager, "is_server_in_maintenance") and self.manager.is_server_in_maintenance():
+            return
         try:
             from modules.free_proxy import FreeProxyManager
             old_prx = self.proxy
@@ -802,14 +804,42 @@ class WatcherWorker:
         except Exception:
             self.next_reward_check_time = time.time() + 30.0
 
+    def _is_worker_active(self) -> bool:
+        return bool(
+            self.is_running
+            and self.manager.is_running
+            and not self.manager.is_server_in_maintenance()
+        )
+
+    def _wait_interruptible(self, duration: float) -> bool:
+        t_end = time.time() + max(0.0, duration)
+        while time.time() < t_end:
+            if not self._is_worker_active():
+                return True
+            time.sleep(min(0.2, max(0.01, t_end - time.time())))
+        return not self._is_worker_active()
+
     def login_and_enter(self) -> bool:
+        from core.server_maintenance import ServerMaintenanceManager
+
         self._close_conn()
+        g_host = self.manager.game_host
+        g_port = self.manager.game_port
+        m_host = self.manager.master_host
+        m_port = self.manager.master_port
+        s_name = self.manager.server_name
+        use_proxy = not getattr(self, "use_direct_ip", False)
+
+        if self.manager.is_server_in_maintenance():
+            self.is_running = False
+            return False
+
         if time.time() < self.phone_active_until:
             rem = int(self.phone_active_until - time.time())
             print(f"[{time.strftime('%H:%M:%S')}] \033[93m[ACC {self.idx}: {self.user}]\033[0m Đang nhường phiên chơi trên điện thoại (còn {rem}s)...", flush=True)
             return False
 
-        if not getattr(self, "use_direct_ip", False) and not self.proxy:
+        if use_proxy and not self.proxy:
             self._rotate_proxy()
             if not self.proxy:
                 self.consecutive_failures += 1
@@ -820,8 +850,8 @@ class WatcherWorker:
         print(f"\033[96m[ACC {self.idx}: {self.user}]\033[0m Đang kết nối ({proxy_desc})...", flush=True)
 
         res, err = AuthManager.master_login(
-            settings.master_host,
-            settings.master_port,
+            m_host,
+            m_port,
             self.user,
             self.pwd,
             proxy=self.proxy
@@ -829,6 +859,19 @@ class WatcherWorker:
         if not res:
             self.consecutive_failures += 1
             err_str = str(err or "")
+            is_maint = ServerMaintenanceManager.record_connection_failure(
+                g_host, g_port,
+                proxy=self.proxy,
+                master_host=m_host,
+                master_port=m_port,
+                server_name=s_name,
+                master_ok=False,
+                error_text=err_str,
+                use_proxy=use_proxy,
+            )
+            if is_maint:
+                self.is_running = False
+                return False
             is_fatal_cred = any(k in err_str.lower() for k in ("sai tài khoản", "sai mật khẩu", "bị khóa", "không tồn tại"))
             print(f"\033[91m[ACC {self.idx}: {self.user} - LỖI ĐĂNG NHẬP (Lần {self.consecutive_failures})]\033[0m {err}", flush=True)
             alert_threshold = 1 if is_fatal_cred else (5 if getattr(self, "use_direct_ip", False) else 15)
@@ -852,22 +895,35 @@ class WatcherWorker:
         ukey, session_id, login_setting = res
 
         conn = AuthManager.connect_game_server(
-            settings.game_host,
-            settings.game_port,
+            g_host,
+            g_port,
             ukey,
             session_id,
             proxy=self.proxy
         )
         if not conn:
             self.consecutive_failures += 1
+            is_maint = ServerMaintenanceManager.record_connection_failure(
+                g_host, g_port,
+                proxy=self.proxy,
+                master_host=m_host,
+                master_port=m_port,
+                server_name=s_name,
+                master_ok=True,
+                error_text="",
+                use_proxy=use_proxy,
+            )
+            if is_maint:
+                self.is_running = False
+                return False
             print(f"\033[91m[ACC {self.idx}: {self.user} - LỖI KẾT NỐI (Lần {self.consecutive_failures})]\033[0m Không thể kết nối tới Game Server!", flush=True)
             alert_threshold = 5 if getattr(self, "use_direct_ip", False) else 15
-            if self.consecutive_failures >= alert_threshold:
+            if self.consecutive_failures >= alert_threshold and not self.manager.is_server_in_maintenance():
                 try:
                     from core.tele_notifier import TeleNotifier
                     TeleNotifier.get_instance().send_error_alert(
                         f"Lỗi Kết Nối Server Watcher (Acc {self.idx})",
-                        f"Tài khoản: {self.user}\nLỗi liên tiếp: {self.consecutive_failures} lần\nKhông thể kết nối tới Game Server ({settings.game_host}:{settings.game_port})",
+                        f"Tài khoản: {self.user}\nLỗi liên tiếp: {self.consecutive_failures} lần\nKhông thể kết nối tới Game Server ({g_host}:{g_port})",
                         source=f"Watcher Acc {self.idx}",
                         cooldown=300.0,
                         dedup_key=f"watcher_{self.idx}_conn"
@@ -876,6 +932,8 @@ class WatcherWorker:
                     pass
             self._rotate_proxy()
             return False
+
+        ServerMaintenanceManager.record_connection_success(g_host, g_port)
 
         try:
             chars = AuthManager.fetch_character_list(conn)
@@ -908,6 +966,16 @@ class WatcherWorker:
             ok = False
         if not ok:
             err_msg = getattr(conn, "last_enter_error", "") or "Server từ chối vào game!"
+            if ServerMaintenanceManager.report_explicit_maintenance(
+                g_host, g_port,
+                reason=err_msg,
+                master_host=m_host,
+                master_port=m_port,
+                server_name=s_name,
+            ):
+                conn.close()
+                self.is_running = False
+                return False
             err_lower = err_msg.lower()
             is_server_busy = ("làm mới đang bận" in err_lower or "thử lại sau" in err_lower)
             is_conflict = (not is_server_busy) and any(
@@ -1443,7 +1511,7 @@ class WatcherWorker:
     def sleep_worker(self, duration: float):
         """Vòng lặp ngủ của worker: gửi heartbeat 8s, kiểm tra nhận quà online, và drain socket 50ms."""
         t_end = time.time() + duration
-        while time.time() < t_end and self.is_running and self.manager.is_running:
+        while time.time() < t_end and self._is_worker_active():
             if getattr(self, "is_event_busy", False):
                 time.sleep(0.05)
                 continue
@@ -1458,76 +1526,86 @@ class WatcherWorker:
     def run_worker_loop(self):
         """Vòng lặp nghiệp vụ riêng của từng Worker."""
         reconnect_attempts = 0
-        while self.is_running and self.manager.is_running:
-            try:
-                if not self.conn or not self.conn.is_connected:
-                    if self.is_phone_active and time.time() < self.phone_active_until:
-                        rem = int(self.phone_active_until - time.time())
-                        print(f"[{time.strftime('%H:%M:%S')}] \033[93m[ACC {self.idx}: {self.user}]\033[0m Đang nhường phiên chơi trên điện thoại (còn {rem}s)...", flush=True)
-                        sleep_time = min(10.0, max(1.0, self.phone_active_until - time.time()))
-                        time.sleep(sleep_time)
-                        continue
-                    self.is_phone_active = False
-
-                    reconnect_attempts += 1
-                    if reconnect_attempts > 1:
-                        backoff = min(60.0, 3.0 * (1.8 ** min(reconnect_attempts - 2, 5)))
-                        time.sleep(backoff)
-
-                    if not self.login_and_enter():
-                        if reconnect_attempts >= 5:
-                            reconnect_attempts = 0
-                        continue
-                    reconnect_attempts = 0
-
-                # Kiểm tra nhận quà online nếu đến mốc
-                if time.time() >= self.next_reward_check_time and self.is_connected:
-                    self.check_and_claim_online_reward()
-
-                # Kiểm tra định kỳ mỗi 60s để đảm bảo nhân vật luôn ở Tân Nguyệt Trấn (Map 37)
-                if time.time() - getattr(self, "last_map_check_time", 0.0) >= 60.0 and self.is_connected:
-                    self.last_map_check_time = time.time()
-                    curr_map = (self.char_info.map_name or "").strip() if self.char_info else ""
-                    if not (("tân nguyệt trấn" in curr_map.lower() or "tan nguyet tran" in curr_map.lower() or curr_map.lower() == "tân nguyệt trấn") and "quảng trường" not in curr_map.lower()):
-                        print(f"[{time.strftime('%H:%M:%S')}] \033[93m[ACC {self.idx}: {self.user}]\033[0m Nhân vật đang ở map '{curr_map}'. Tự động dịch chuyển về đúng map Tân Nguyệt Trấn...", flush=True)
-                        self.ensure_npc_and_map()
-
-                # Kiểm tra và tự động thực hiện Rút Thưởng hoặc Vấn Đáp nếu đến lịch
-                if not self.is_event_busy:
-                    if self.is_lottery_due():
-                        self.execute_in_session_lottery()
-                    elif self.is_quiz_due():
-                        self.execute_in_session_quiz()
-
-                if self.is_event_busy:
-                    time.sleep(0.5)
-                    continue
-
-                scan_int = getattr(self.manager, "scan_interval", 15.0)
-                if self.role == "char":
-                    self.manager.do_character_scan_step(self)
-                    self.sleep_worker(scan_int)
-
-                elif self.role == "item":
-                    self.manager.do_item_scan_step(self)
-                    self.sleep_worker(scan_int)
-
-                elif self.role == "both":
-                    self.manager.do_character_scan_step(self)
-                    self.sleep_worker(min(2.0, scan_int / 2))
-                    self.manager.do_item_scan_step(self)
-                    self.sleep_worker(max(1.0, scan_int - 2.0))
-
-                else:
-                    self.sleep_worker(1.0)
-            except Exception as e:
-                print(f"[ACC {self.idx}: {self.user}] [LỖI NGOẠI LỆ WORKER] {e}", flush=True)
+        try:
+            while self._is_worker_active():
                 try:
-                    from core.tele_notifier import TeleNotifier
-                    TeleNotifier.get_instance().send_error_alert(f"Ngoại Lệ Worker (Acc {self.idx})", f"Tài khoản: {self.user}\nLỗi: {e}", source=f"Watcher Worker {self.idx}", cooldown=60.0)
-                except Exception:
-                    pass
-                time.sleep(2.0)
+                    if not self.conn or not self.conn.is_connected:
+                        if self.is_phone_active and time.time() < self.phone_active_until:
+                            rem = int(self.phone_active_until - time.time())
+                            print(f"[{time.strftime('%H:%M:%S')}] \033[93m[ACC {self.idx}: {self.user}]\033[0m Đang nhường phiên chơi trên điện thoại (còn {rem}s)...", flush=True)
+                            sleep_time = min(10.0, max(1.0, self.phone_active_until - time.time()))
+                            if self._wait_interruptible(sleep_time):
+                                break
+                            continue
+                        self.is_phone_active = False
+
+                        reconnect_attempts += 1
+                        if reconnect_attempts > 1:
+                            backoff = min(60.0, 3.0 * (1.8 ** min(reconnect_attempts - 2, 5)))
+                            if self._wait_interruptible(backoff):
+                                break
+
+                        if not self._is_worker_active():
+                            break
+                        if not self.login_and_enter():
+                            if reconnect_attempts >= 5:
+                                reconnect_attempts = 0
+                            continue
+                        reconnect_attempts = 0
+
+                    # Kiểm tra nhận quà online nếu đến mốc
+                    if time.time() >= self.next_reward_check_time and self.is_connected:
+                        self.check_and_claim_online_reward()
+
+                    # Kiểm tra định kỳ mỗi 60s để đảm bảo nhân vật luôn ở Tân Nguyệt Trấn (Map 37)
+                    if time.time() - getattr(self, "last_map_check_time", 0.0) >= 60.0 and self.is_connected:
+                        self.last_map_check_time = time.time()
+                        curr_map = (self.char_info.map_name or "").strip() if self.char_info else ""
+                        if not (("tân nguyệt trấn" in curr_map.lower() or "tan nguyet tran" in curr_map.lower() or curr_map.lower() == "tân nguyệt trấn") and "quảng trường" not in curr_map.lower()):
+                            print(f"[{time.strftime('%H:%M:%S')}] \033[93m[ACC {self.idx}: {self.user}]\033[0m Nhân vật đang ở map '{curr_map}'. Tự động dịch chuyển về đúng map Tân Nguyệt Trấn...", flush=True)
+                            self.ensure_npc_and_map()
+
+                    # Kiểm tra và tự động thực hiện Rút Thưởng hoặc Vấn Đáp nếu đến lịch
+                    if not self.is_event_busy:
+                        if self.is_lottery_due():
+                            self.execute_in_session_lottery()
+                        elif self.is_quiz_due():
+                            self.execute_in_session_quiz()
+
+                    if self.is_event_busy:
+                        time.sleep(0.5)
+                        continue
+
+                    scan_int = getattr(self.manager, "scan_interval", 15.0)
+                    if self.role == "char":
+                        self.manager.do_character_scan_step(self)
+                        self.sleep_worker(scan_int)
+
+                    elif self.role == "item":
+                        self.manager.do_item_scan_step(self)
+                        self.sleep_worker(scan_int)
+
+                    elif self.role == "both":
+                        self.manager.do_character_scan_step(self)
+                        self.sleep_worker(min(2.0, scan_int / 2))
+                        self.manager.do_item_scan_step(self)
+                        self.sleep_worker(max(1.0, scan_int - 2.0))
+
+                    else:
+                        self.sleep_worker(1.0)
+                except Exception as e:
+                    if not self._is_worker_active():
+                        break
+                    print(f"[ACC {self.idx}: {self.user}] [LỖI NGOẠI LỆ WORKER] {e}", flush=True)
+                    try:
+                        from core.tele_notifier import TeleNotifier
+                        TeleNotifier.get_instance().send_error_alert(f"Ngoại Lệ Worker (Acc {self.idx})", f"Tài khoản: {self.user}\nLỗi: {e}", source=f"Watcher Worker {self.idx}", cooldown=60.0)
+                    except Exception:
+                        pass
+                    if self._wait_interruptible(2.0):
+                        break
+        finally:
+            self._close_conn()
 
 
 class MultiAccountMarketWatcher:
@@ -1543,7 +1621,12 @@ class MultiAccountMarketWatcher:
         accounts_file: str = "accountsNV.txt",
         storage_char_file: str = "storage/market_characters.json",
         storage_item_file: str = "storage/market_items.json",
-        telegram_bot = None
+        telegram_bot = None,
+        game_host: Optional[str] = None,
+        game_port: Optional[int] = None,
+        master_host: Optional[str] = None,
+        master_port: Optional[int] = None,
+        server_name: Optional[str] = None,
     ):
         self.base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.accounts_file = self._resolve_path(accounts_file)
@@ -1551,6 +1634,12 @@ class MultiAccountMarketWatcher:
         self.storage_item_file = self._resolve_path(storage_item_file)
         self.storage_price_file = self._resolve_path("storage/item_price_history.json")
         self.config_path = self._resolve_path("config_247.json")
+        self.game_host = str(game_host or settings.game_host).strip()
+        self.game_port = int(game_port if game_port is not None else settings.game_port)
+        self.master_host = str(master_host or settings.master_host).strip()
+        self.master_port = int(master_port if master_port is not None else settings.master_port)
+        self.server_name = str(server_name or settings.game_server_name).strip()
+        self._maint_token: Optional[int] = None
         self._cached_mkt_cfg: Optional[Dict[str, Any]] = None
         self._cached_cfg_mtime: float = 0.0
 
@@ -1579,6 +1668,10 @@ class MultiAccountMarketWatcher:
 
         self.next_char_scan_time = time.time() + self.scan_interval
         self.next_item_scan_time = time.time() + self.scan_interval
+
+    def is_server_in_maintenance(self) -> bool:
+        from core.server_maintenance import ServerMaintenanceManager
+        return ServerMaintenanceManager.is_server_in_maintenance(self.game_host, self.game_port)
 
     def _resolve_path(self, path_str: str) -> str:
         if not path_str or os.path.isabs(path_str):
@@ -2383,7 +2476,19 @@ class MultiAccountMarketWatcher:
         self.run()
 
     def run(self):
+        from core.server_maintenance import ServerMaintenanceManager
+
+        if self.is_server_in_maintenance():
+            print(f"\n\033[93m[SERVER BẢO TRÌ]\033[0m {self.server_name} ({self.game_host}:{self.game_port}) đang bảo trì. Không khởi chạy worker.")
+            return
+
         self.is_running = True
+        ServerMaintenanceManager.unregister_stop_callback(self._maint_token)
+        self._maint_token = ServerMaintenanceManager.register_stop_callback(
+            self.game_host,
+            self.game_port,
+            lambda _sk, _reason: self.stop(),
+        )
 
         print("\n" + "=" * 80)
         print("  GIÁM SÁT SỞ GIAO DỊCH & ĐOẠT LÌ XÌ ĐA TÀI KHOẢN (5 ACC)")
@@ -2449,7 +2554,7 @@ class MultiAccountMarketWatcher:
         print("\n\033[92m[THEO DÕI HOẠT ĐỘNG]\033[0m Tất cả tài khoản đã sẵn sàng! Đang quét chợ & trực chiến Lì Xì...\n")
 
         try:
-            while self.is_running:
+            while self.is_running and not self.is_server_in_maintenance():
                 self.print_idle_status()
                 time.sleep(1.0)
         except KeyboardInterrupt:
@@ -2478,7 +2583,11 @@ class MultiAccountMarketWatcher:
         return threads
 
     def stop(self):
+        from core.server_maintenance import ServerMaintenanceManager
+
         self.is_running = False
+        ServerMaintenanceManager.unregister_stop_callback(self._maint_token)
+        self._maint_token = None
         self.clear_in_place_line()
 
         from modules.free_proxy import FreeProxyManager
@@ -2492,6 +2601,14 @@ class MultiAccountMarketWatcher:
             if not getattr(w, "use_direct_ip", False) and w.proxy:
                 try:
                     FreeProxyManager.release_proxy(w.proxy)
+                except Exception:
+                    pass
+        curr_t = threading.current_thread()
+        for w in self.workers:
+            wt = getattr(w, "thread", None)
+            if wt and wt is not curr_t and wt.is_alive():
+                try:
+                    wt.join(timeout=1.5)
                 except Exception:
                     pass
 

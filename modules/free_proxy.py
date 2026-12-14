@@ -385,21 +385,29 @@ class FreeProxyManager:
             pass
 
     @classmethod
-    def test_proxy_alive(cls, proxy_str: str, timeout: float = 2.5) -> bool:
-        """Kiểm tra nhanh xem Proxy có kết nối được tới Game Server / Master Server không."""
+    def test_proxy_alive(
+        cls,
+        proxy_str: str,
+        timeout: float = 2.5,
+        target_host: Optional[str] = None,
+        target_port: Optional[int] = None,
+    ) -> bool:
+        """Kiểm tra nhanh xem Proxy có kết nối được tới Game Server (hoặc target chỉ định) không."""
         if not proxy_str:
             return False
         p = proxy_str[9:] if proxy_str.startswith("socks5://") else proxy_str
         if ":" not in p:
             return False
+        t_host = target_host or settings.game_host
+        t_port = int(target_port if target_port is not None else settings.game_port)
         sock = None
         try:
-            host, port = p.split(":")
+            host, port = p.split(":", 1)
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(timeout)
             sock.connect((host, int(port)))
-            # Kiểm tra bắt tay SOCKS5 tới Game Server
-            return _connect_socks5(sock, settings.game_host, settings.game_port)
+            # Kiểm tra bắt tay SOCKS5 tới target
+            return _connect_socks5(sock, t_host, t_port)
         except Exception:
             return False
         finally:
@@ -451,6 +459,13 @@ class FreeProxyManager:
     def mark_proxy_dead(cls, proxy_str, force=False):
         if not proxy_str:
             return
+        if not force:
+            try:
+                from core.server_maintenance import ServerMaintenanceManager
+                if ServerMaintenanceManager.is_server_in_maintenance(settings.game_host, settings.game_port):
+                    return
+            except Exception:
+                pass
         with cls._lock:
             cnt = cls._proxy_fail_counts.get(proxy_str, 0) + 1
             cls._proxy_fail_counts[proxy_str] = cnt

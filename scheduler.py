@@ -122,78 +122,87 @@ class PVTKScheduler:
                 # Cập nhật lại config nếu có thay đổi từ bên ngoài
                 self.reload_config()
 
-                # 1. Job Daily Re-login (Khung giờ từ relogin_time trở đi trong ngày)
-                if now_str >= self.relogin_time and now_str <= "07:59" and self.last_triggered_relogin_date != today_str:
-                    self.last_triggered_relogin_date = today_str
-                    self._save_state()
-                    print(f"\n[SCHEDULER {now_str}] ⏰ Bắt đầu Job Daily Re-login ngày mới ({today_str})...")
-                    if self.telegram_bot:
-                        self.telegram_bot.send_message(
-                            f"⏰ <b>[{now_str}] TỰ ĐỘNG RE-LOGIN NGÀY MỚI</b>\n"
-                            f"Đang ngắt kết nối và đăng nhập lại toàn bộ tài khoản để nhận quà ngày mới..."
-                        )
-                    if self.context and hasattr(self.context, "daily_relogin"):
-                        threading.Thread(target=self.context.daily_relogin, daemon=True, name="JobReloginThread").start()
+                in_maintenance = bool(
+                    self.context
+                    and hasattr(self.context, "is_server_in_maintenance")
+                    and self.context.is_server_in_maintenance()
+                )
+                is_paused = bool(self.context and getattr(self.context, "is_paused", False))
 
-                # 2. Job Login Lottery (Rút Thưởng Login lúc 07:01 - Nhân vật Lv >= 35)
-                if now_str >= self.login_lottery_time and now_str <= "23:59" and self.last_triggered_login_lottery_date != today_str:
-                    self.last_triggered_login_lottery_date = today_str
-                    self._save_state()
-                    print(f"\n[SCHEDULER {now_str}] 🎁 Bắt đầu Job Tự động Rút Thưởng Login (Lv >= {self.login_lottery_min_level})...")
-                    if self.telegram_bot:
-                        self.telegram_bot.send_message(
-                            f"🎁 <b>[{now_str}] BẮT ĐẦU TỰ ĐỘNG RÚT THƯỞNG LOGIN</b>\n"
-                            f"Hệ thống đang tự động quay thưởng đăng nhập cho các nhân vật có cấp độ &gt;= {self.login_lottery_min_level}..."
-                        )
-                    if self.context and hasattr(self.context, "trigger_login_lottery_event"):
-                        threading.Thread(target=self.context.trigger_login_lottery_event, daemon=True, name="JobLoginLotteryThread").start()
+                if not in_maintenance and not is_paused:
+                    # 1. Job Daily Re-login (Khung giờ từ relogin_time trở đi trong ngày)
+                    if now_str >= self.relogin_time and now_str <= "07:59" and self.last_triggered_relogin_date != today_str:
+                        self.last_triggered_relogin_date = today_str
+                        self._save_state()
+                        print(f"\n[SCHEDULER {now_str}] ⏰ Bắt đầu Job Daily Re-login ngày mới ({today_str})...")
+                        if self.telegram_bot:
+                            self.telegram_bot.send_message(
+                                f"⏰ <b>[{now_str}] TỰ ĐỘNG RE-LOGIN NGÀY MỚI</b>\n"
+                                f"Đang ngắt kết nối và đăng nhập lại toàn bộ tài khoản để nhận quà ngày mới..."
+                            )
+                        if self.context and hasattr(self.context, "daily_relogin"):
+                            threading.Thread(target=self.context.daily_relogin, daemon=True, name="JobReloginThread").start()
 
-                # 3. Job Quiz Event (Vấn Đáp - Kiểm tra trong toàn bộ cửa sổ quiz_start -> quiz_end)
-                if self.quiz_start <= now_str <= self.quiz_end and self.last_triggered_quiz_date != today_str:
-                    self.last_triggered_quiz_date = today_str
-                    self._save_state()
-                    print(f"\n[SCHEDULER {now_str}] 🎓 Bắt đầu Job Vấn Đáp Tại Chỗ ({self.quiz_start} - {self.quiz_end})...")
-                    if self.telegram_bot:
-                        self.telegram_bot.send_message(
-                            f"🎓 <b>[{now_str}] BẮT ĐẦU SỰ KIỆN VẤN ĐÁP TỰ ĐỘNG</b>\n"
-                            f"Hệ thống tự động kích hoạt Vấn Đáp cho toàn bộ tài khoản (mọi cấp độ)..."
-                        )
-                    if self.context and hasattr(self.context, "trigger_quiz_event"):
-                        threading.Thread(target=self.context.trigger_quiz_event, daemon=True, name="JobQuizThread").start()
+                    # 2. Job Login Lottery (Rút Thưởng Login lúc 07:01 - Nhân vật Lv >= 35)
+                    if now_str >= self.login_lottery_time and now_str <= "23:59" and self.last_triggered_login_lottery_date != today_str:
+                        self.last_triggered_login_lottery_date = today_str
+                        self._save_state()
+                        print(f"\n[SCHEDULER {now_str}] 🎁 Bắt đầu Job Tự động Rút Thưởng Login (Lv >= {self.login_lottery_min_level})...")
+                        if self.telegram_bot:
+                            self.telegram_bot.send_message(
+                                f"🎁 <b>[{now_str}] BẮT ĐẦU TỰ ĐỘNG RÚT THƯỞNG LOGIN</b>\n"
+                                f"Hệ thống đang tự động quay thưởng đăng nhập cho các nhân vật có cấp độ &gt;= {self.login_lottery_min_level}..."
+                            )
+                        if self.context and hasattr(self.context, "trigger_login_lottery_event"):
+                            threading.Thread(target=self.context.trigger_login_lottery_event, daemon=True, name="JobLoginLotteryThread").start()
 
-                # 3. Job Auto Sell (Bán vật phẩm vào Shop - auto_sell_time đến 23:59)
-                if now_str >= self.auto_sell_time and now_str <= "23:59" and self.last_triggered_auto_sell_date != today_str:
-                    self.last_triggered_auto_sell_date = today_str
-                    self._save_state()
-                    kw_display = ", ".join(self.auto_sell_keywords)
-                    s_kw_display = html.escape(kw_display)
-                    print(f"\n[SCHEDULER {now_str}] 💰 Bắt đầu Job Tự động bán vật phẩm theo lịch ({self.auto_sell_time} - [{kw_display}])...")
-                    if self.telegram_bot:
-                        self.telegram_bot.send_message(
-                            f"💰 <b>[{now_str}] TỰ ĐỘNG BÁN VẬT PHẨM THEO LỊCH TRÌNH</b>\n"
-                            f"Hệ thống đang tự động bán các vật phẩm khớp từ khóa: <code>{s_kw_display}</code> cho toàn bộ tài khoản..."
-                        )
-                    if self.context and hasattr(self.context, "delete_items"):
-                        self.context.delete_items(
-                            self.auto_sell_keywords,
-                            callback=lambda msg: self.telegram_bot.send_message(msg) if self.telegram_bot else None
-                        )
+                    # 3. Job Quiz Event (Vấn Đáp - Kiểm tra trong toàn bộ cửa sổ quiz_start -> quiz_end)
+                    if self.quiz_start <= now_str <= self.quiz_end and self.last_triggered_quiz_date != today_str:
+                        self.last_triggered_quiz_date = today_str
+                        self._save_state()
+                        print(f"\n[SCHEDULER {now_str}] 🎓 Bắt đầu Job Vấn Đáp Tại Chỗ ({self.quiz_start} - {self.quiz_end})...")
+                        if self.telegram_bot:
+                            self.telegram_bot.send_message(
+                                f"🎓 <b>[{now_str}] BẮT ĐẦU SỰ KIỆN VẤN ĐÁP TỰ ĐỘNG</b>\n"
+                                f"Hệ thống tự động kích hoạt Vấn Đáp cho toàn bộ tài khoản (mọi cấp độ)..."
+                            )
+                        if self.context and hasattr(self.context, "trigger_quiz_event"):
+                            threading.Thread(target=self.context.trigger_quiz_event, daemon=True, name="JobQuizThread").start()
 
-                # 4. Job Lottery Event (Rút Thưởng May Mắn - Kiểm tra trong cửa sổ lottery_start -> 23:59)
-                if now_str >= self.lottery_start and now_str <= "23:59" and self.last_triggered_lottery_date != today_str:
-                    self.last_triggered_lottery_date = today_str
-                    self._save_state()
-                    print(f"\n[SCHEDULER {now_str}] 🎲 Bắt đầu Job Rút Thưởng May Mắn (Lv30+)...")
-                    if self.telegram_bot:
-                        self.telegram_bot.send_message(
-                            f"🎲 <b>[{now_str}] BẮT ĐẦU RÚT THƯỞNG MAY MẮN TỰ ĐỘNG</b>\n"
-                            f"Đang tự động thực hiện rút thưởng cho các nhân vật đủ điều kiện..."
-                        )
-                    if self.context and hasattr(self.context, "trigger_lottery_event"):
-                        threading.Thread(target=self.context.trigger_lottery_event, daemon=True, name="JobLotteryThread").start()
+                    # 3. Job Auto Sell (Bán vật phẩm vào Shop - auto_sell_time đến 23:59)
+                    if now_str >= self.auto_sell_time and now_str <= "23:59" and self.last_triggered_auto_sell_date != today_str:
+                        self.last_triggered_auto_sell_date = today_str
+                        self._save_state()
+                        kw_display = ", ".join(self.auto_sell_keywords)
+                        s_kw_display = html.escape(kw_display)
+                        print(f"\n[SCHEDULER {now_str}] 💰 Bắt đầu Job Tự động bán vật phẩm theo lịch ({self.auto_sell_time} - [{kw_display}])...")
+                        if self.telegram_bot:
+                            self.telegram_bot.send_message(
+                                f"💰 <b>[{now_str}] TỰ ĐỘNG BÁN VẬT PHẨM THEO LỊCH TRÌNH</b>\n"
+                                f"Hệ thống đang tự động bán các vật phẩm khớp từ khóa: <code>{s_kw_display}</code> cho toàn bộ tài khoản..."
+                            )
+                        if self.context and hasattr(self.context, "delete_items"):
+                            self.context.delete_items(
+                                self.auto_sell_keywords,
+                                callback=lambda msg: self.telegram_bot.send_message(msg) if self.telegram_bot else None
+                            )
 
-                # 4. Periodic Health Check (mỗi 5 phút)
-                if time.time() - self.last_health_check_time >= 300:
+                    # 4. Job Lottery Event (Rút Thưởng May Mắn - Kiểm tra trong cửa sổ lottery_start -> 23:59)
+                    if now_str >= self.lottery_start and now_str <= "23:59" and self.last_triggered_lottery_date != today_str:
+                        self.last_triggered_lottery_date = today_str
+                        self._save_state()
+                        print(f"\n[SCHEDULER {now_str}] 🎲 Bắt đầu Job Rút Thưởng May Mắn (Lv30+)...")
+                        if self.telegram_bot:
+                            self.telegram_bot.send_message(
+                                f"🎲 <b>[{now_str}] BẮT ĐẦU RÚT THƯỞNG MAY MẮN TỰ ĐỘNG</b>\n"
+                                f"Đang tự động thực hiện rút thưởng cho các nhân vật đủ điều kiện..."
+                            )
+                        if self.context and hasattr(self.context, "trigger_lottery_event"):
+                            threading.Thread(target=self.context.trigger_lottery_event, daemon=True, name="JobLotteryThread").start()
+
+                # 4. Periodic Health Check (mỗi 60s khi đang bảo trì để phát hiện mở lại nhanh, bình thường mỗi 5 phút)
+                hc_interval = 60 if in_maintenance else 300
+                if time.time() - self.last_health_check_time >= hc_interval:
                     self.last_health_check_time = time.time()
                     if self.context and hasattr(self.context, "health_check"):
                         self.context.health_check()

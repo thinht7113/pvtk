@@ -22,6 +22,7 @@ Usage:
 """
 
 import time
+import html
 import logging
 from typing import Optional, Callable, List, Tuple, Any, Dict
 
@@ -97,7 +98,18 @@ def run_event(
         report_fn: Hàm tạo báo cáo. Nhận (elapsed, total_accounts, summary) → trả về chuỗi HTML report.
         callback: Optional callback gửi message về Telegram.
     """
-    # --- 1. Acquire event lock (chống chạy song song) ---
+    # --- 1. Kiểm tra tạm dừng / bảo trì & Acquire event lock (chống chạy song song) ---
+    if getattr(automation, "is_paused", False):
+        msg = "⏸ Hệ thống đang tạm dừng. Vui lòng khởi động lại trước khi chạy sự kiện."
+        _send(automation, callback, msg)
+        return
+    if hasattr(automation, "is_server_in_maintenance") and automation.is_server_in_maintenance():
+        info = automation.get_maintenance_info() if hasattr(automation, "get_maintenance_info") else {}
+        reason = info.get("reason") or "Máy chủ đang bảo trì"
+        msg = f"🛠 <b>Máy chủ đang bảo trì — không thể chạy {html.escape(event_name)}:</b>\n<code>{html.escape(str(reason))}</code>"
+        _send(automation, callback, msg)
+        return
+
     with automation.event_lock:
         if automation.is_event_running:
             msg = "⚠️ Hiện đang có một sự kiện/tiến trình khác đang chạy. Vui lòng đợi hoàn tất."
@@ -149,10 +161,14 @@ def run_event(
         logger.error(err_msg, exc_info=True)
         _send(automation, callback, err_msg)
     finally:
-        # --- 7. Luôn khởi động lại online rewards + giải phóng lock ---
+        # --- 7. Luôn khởi động lại online rewards (nếu không bảo trì/tạm dừng) + giải phóng lock ---
         try:
-            logger.info(f"▶️ [{event_name}] Khởi động lại luồng treo online nhận quà...")
-            automation.start_online_rewards()
+            in_maint = hasattr(automation, "is_server_in_maintenance") and automation.is_server_in_maintenance()
+            if not getattr(automation, "is_paused", False) and not in_maint:
+                logger.info(f"▶️ [{event_name}] Khởi động lại luồng treo online nhận quà...")
+                automation.start_online_rewards()
+            elif in_maint:
+                logger.info(f"🛠 [{event_name}] Máy chủ đang bảo trì, giữ các luồng ở trạng thái dừng.")
         except Exception as e_res:
             logger.error(f"Lỗi khởi động lại luồng treo online: {e_res}")
         with automation.event_lock:

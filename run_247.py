@@ -334,6 +334,58 @@ class PVTKMaster247:
         self._stop_lock = threading.Lock()
         self._stopped = False
 
+        from core.server_maintenance import get_configured_server_info, normalize_server_key
+        (
+            self.server_host,
+            self.server_port,
+            self.master_host,
+            self.master_port,
+            self.server_name,
+        ) = get_configured_server_info(self.config)
+        self.server_key = normalize_server_key(self.server_host, self.server_port)
+        self._maint_token: Optional[int] = None
+        self._maint_action_lock = threading.Lock()
+        self._maint_notified = False
+
+    def is_server_in_maintenance(self) -> bool:
+        from core.server_maintenance import ServerMaintenanceManager
+        return ServerMaintenanceManager.is_server_in_maintenance(self.server_host, self.server_port)
+
+    def get_maintenance_info(self) -> Dict[str, Any]:
+        from core.server_maintenance import ServerMaintenanceManager
+        return ServerMaintenanceManager.get_maintenance_info(self.server_host, self.server_port)
+
+    def _on_server_maintenance(self, server_key: str, reason: str):
+        """Dừng toàn bộ luồng thuộc server đang bảo trì và gửi thông báo Telegram."""
+        if not self.is_running:
+            return
+        with self._maint_action_lock:
+            self._server_unreachable = True
+            logger.warning(
+                f"🛠 [SERVER BẢO TRÌ] {self.server_name} ({server_key}): {reason}. "
+                f"Đang dừng toàn bộ luồng thuộc server này..."
+            )
+            try:
+                self.stop_online_rewards_temporarily(timeout=4.0)
+            except Exception:
+                pass
+            if self.special_watcher:
+                try:
+                    self.special_watcher.stop(timeout=3.0)
+                except Exception:
+                    pass
+            _trim_process_memory()
+            if not self._maint_notified:
+                self._maint_notified = True
+                if self.telegram_bot:
+                    self.telegram_bot.send_message(
+                        f"🛠 <b>[MÁY CHỦ ĐANG BẢO TRÌ - ĐÃ DỪNG TOÀN BỘ LUỒNG]</b>\n"
+                        f"🌐 <b>Máy chủ:</b> {html.escape(self.server_name)} (<code>{self.server_host}:{self.server_port}</code>)\n"
+                        f"📌 <b>Lý do:</b> <code>{html.escape(str(reason))}</code>\n\n"
+                        f"⏹ Hệ thống đã tự động dừng toàn bộ các luồng tài khoản thuộc server này để tránh spam kết nối/proxy.\n"
+                        f"🔍 Bot vẫn theo dõi định kỳ qua Proxy và sẽ tự động chạy lại ngay khi server mở lại!"
+                    )
+
     def _load_config(self) -> Dict[str, Any]:
         default_cfg = {
             "telegram": {"bot_token": "", "chat_id": "", "enabled": True, "admin_ids": []},
@@ -507,8 +559,29 @@ class PVTKMaster247:
         # 2. Nạp tài khoản và chuẩn bị Proxy
         self.prepare_accounts_and_proxies()
 
+        from core.server_maintenance import ServerMaintenanceManager
+        ServerMaintenanceManager.unregister_stop_callback(self._maint_token)
+        self._maint_token = ServerMaintenanceManager.register_stop_callback(
+            self.server_host, self.server_port, self._on_server_maintenance
+        )
+        ServerMaintenanceManager.set_sample_credentials_provider(
+            lambda: (
+                (self.accounts[0][0], self.accounts[0][1])
+                if self.accounts
+                else ((self.raw_accounts[0][0], self.raw_accounts[0][1]) if self.raw_accounts else None)
+            )
+        )
+
         # 2. Khởi động 5 Acc Đặc Biệt
-        self.special_watcher = SpecialWatcherManager(self.special_accounts, telegram_bot=self.telegram_bot)
+        self.special_watcher = SpecialWatcherManager(
+            self.special_accounts,
+            telegram_bot=self.telegram_bot,
+            game_host=self.server_host,
+            game_port=self.server_port,
+            master_host=self.master_host,
+            master_port=self.master_port,
+            server_name=self.server_name,
+        )
         self.special_watcher.start()
 
         # 3. Khởi động Luồng Treo Nhận Quà Online cho các acc còn lại
@@ -521,6 +594,13 @@ class PVTKMaster247:
         logger.info("Toàn bộ 4 phân hệ chính đã khởi động thành công và đang hoạt động 24/7.")
 
     def start_online_rewards(self):
+        if self.is_paused:
+            return
+        if self.is_server_in_maintenance():
+            logger.info(
+                f"🛠 [SERVER BẢO TRÌ] Bỏ qua khởi động luồng treo online cho {self.server_name} ({self.server_key})."
+            )
+            return
         if not self.online_reward_accounts:
             return
 
@@ -536,7 +616,7 @@ class PVTKMaster247:
 
         def _run_online_rewards_loop():
             from modules.daily_history import DailyHistoryManager
-            while not self.online_reward_stop_event.is_set() and self.is_running:
+            while not self.online_reward_stop_event.is_set() and self.is_running and not self.is_server_in_maintenance():
                 # 1. Lọc trước các tài khoản chưa hoàn thành đủ quà online của cả 3 NV hôm nay
                 pending_accounts = [
                     acc for acc in self.online_reward_accounts
@@ -714,6 +794,9 @@ class PVTKMaster247:
 
     def daily_relogin(self):
         """00:01: Reset and re-login all accounts for fresh daily online rewards."""
+        if self.is_paused or self.is_server_in_maintenance():
+            logger.info("🛠 [00:01] Bỏ qua Re-login vì hệ thống đang tạm dừng hoặc máy chủ đang bảo trì.")
+            return
         logger.info("⏰ [00:01] Thực hiện Re-login toàn bộ tài khoản ngày mới...")
         try:
             OnlineRewardRunner._session_cache.clear()
@@ -742,82 +825,81 @@ class PVTKMaster247:
             self.telegram_bot.send_message(msg)
 
     def health_check(self):
-        """Periodic deep health check every 5 minutes - auto-recover all subsystems."""
+        """Periodic deep health check - detects maintenance, stops server threads, and auto-recovers."""
         if not self.is_running:
             return
 
-        # === 1. Kiểm tra kết nối tới Máy chủ Game (qua Proxy nếu use_proxy=True) ===
-        srv_cfg = self.config.get("server", {})
-        g_host = srv_cfg.get("game_host", "123.30.142.210")
-        g_port = srv_cfg.get("game_port", 10000)
+        from core.server_maintenance import ServerMaintenanceManager, get_configured_server_info
+
+        g_host, g_port, m_host, m_port, s_name = get_configured_server_info(self.config)
+        self.server_host, self.server_port = g_host, g_port
+        self.master_host, self.master_port = m_host, m_port
+        self.server_name = s_name
         use_proxy = bool(self.config.get("use_proxy", True))
 
-        server_reachable: Optional[bool] = None
-        last_err: str = ""
+        in_maint = self.is_server_in_maintenance()
+        recovered_now = False
 
-        if use_proxy:
-            watcher_online = 0
-            if self.special_watcher:
-                watcher_online = self.special_watcher.get_status().get("online_count", 0)
-            online_rt = 0
-            if self.online_reward_runner and hasattr(self.online_reward_runner, "get_realtime_online_count"):
-                try:
-                    online_rt = self.online_reward_runner.get_realtime_online_count()
-                except Exception:
-                    online_rt = 0
-
-            if watcher_online > 0 or online_rt > 0:
-                server_reachable = True
+        # === 1. Kiểm tra kết nối tới Máy chủ Game (chỉ qua Proxy nếu use_proxy=True) ===
+        if not self.is_paused:
+            if in_maint:
+                reachable, _is_maint, _probe_reason = ServerMaintenanceManager.probe_server_availability(
+                    g_host, g_port, m_host, m_port, s_name, use_proxy=use_proxy
+                )
+                if reachable is True:
+                    ServerMaintenanceManager.clear_maintenance(g_host, g_port)
+                    self._server_unreachable = False
+                    self._maint_notified = False
+                    recovered_now = True
+                    logger.info(f"✅ Máy chủ {s_name} ({g_host}:{g_port}) đã mở lại! Tự động khởi động lại các luồng...")
+                    if self.special_watcher and not self.special_watcher.is_running:
+                        self.special_watcher.accounts = self.special_accounts
+                        self.special_watcher.start()
+                    self.start_online_rewards()
+                    if self.telegram_bot:
+                        self.telegram_bot.send_message(
+                            f"✅ <b>[MÁY CHỦ ĐÃ MỞ LẠI]</b>\n"
+                            f"🌐 <b>Máy chủ:</b> {html.escape(s_name)} (<code>{g_host}:{g_port}</code>)\n"
+                            f"🚀 Đã tự động khởi động lại toàn bộ luồng thuộc server này!"
+                        )
+                else:
+                    # Đảm bảo toàn bộ luồng thuộc server đang bảo trì luôn ở trạng thái dừng
+                    if self.online_reward_thread and self.online_reward_thread.is_alive():
+                        self.stop_online_rewards_temporarily(timeout=3.0)
+                    if self.special_watcher and self.special_watcher.is_running:
+                        self.special_watcher.stop(timeout=3.0)
             else:
-                with FreeProxyManager._lock:
-                    all_proxies = list(FreeProxyManager._proxies)
-                sample_proxies = random.sample(all_proxies, min(6, len(all_proxies))) if all_proxies else []
-                if len(sample_proxies) >= 5:
-                    any_ok = any(FreeProxyManager.test_proxy_alive(p, timeout=3.5) for p in sample_proxies)
-                    server_reachable = True if any_ok else False
-                    if not any_ok:
-                        last_err = f"Kiểm tra qua {len(sample_proxies)} proxy ngẫu nhiên đều không tới được {g_host}:{g_port}"
-        else:
-            hc_sock = None
-            try:
-                hc_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                hc_sock.settimeout(5.0)
-                hc_sock.connect((g_host, g_port))
-                server_reachable = True
-            except Exception as e:
-                server_reachable = False
-                last_err = str(e)
-            finally:
-                if hc_sock is not None:
+                watcher_online = self.special_watcher.get_status().get("online_count", 0) if self.special_watcher else 0
+                online_rt = 0
+                if self.online_reward_runner and hasattr(self.online_reward_runner, "get_realtime_online_count"):
                     try:
-                        hc_sock.close()
+                        online_rt = self.online_reward_runner.get_realtime_online_count()
                     except Exception:
-                        pass
+                        online_rt = 0
 
-        if server_reachable is True:
-            if self._server_unreachable:
-                self._server_unreachable = False
-                logger.info(f"Đã khôi phục kết nối thành công đến Game Server ({g_host}:{g_port}).")
-                if self.telegram_bot:
-                    self.telegram_bot.send_message(
-                        f"✅ <b>[ĐÃ KHÔI PHỤC KẾT NỐI]</b>\n"
-                        f"Máy chủ Game (<code>{g_host}:{g_port}</code>) đã mở lại bình thường.\n"
-                        f"Bot đang tiếp tục chu trình tự động hóa 24/7."
+                if watcher_online > 0 or online_rt > 0:
+                    if self._server_unreachable:
+                        self._server_unreachable = False
+                else:
+                    reachable, is_maint, last_err = ServerMaintenanceManager.probe_server_availability(
+                        g_host, g_port, m_host, m_port, s_name, use_proxy=use_proxy
                     )
-        elif server_reachable is False:
-            if not self._server_unreachable:
-                self._server_unreachable = True
-                logger.error(f"Không thể kết nối đến Game Server ({g_host}:{g_port}): {last_err}")
-                if self.telegram_bot:
-                    self.telegram_bot.send_message(
-                        f"⚠️ <b>[CẢNH BÁO MẤT KẾT NỐI GAME SERVER]</b>\n"
-                        f"Không thể kết nối tới Server Game (<code>{g_host}:{g_port}</code>).\n"
-                        f"👉 <b>Nguyên nhân:</b> Game đang BẢO TRÌ hoặc mạng/proxy bị gián đoạn.\n"
-                        f"Bot sẽ tự động giữ phiên và tự kết nối lại ngay khi server mở lại!"
-                    )
+                    if reachable is True and self._server_unreachable:
+                        self._server_unreachable = False
+                        logger.info(f"Đã khôi phục kết nối thành công đến Game Server ({g_host}:{g_port}).")
+                    elif reachable is False and is_maint:
+                        ServerMaintenanceManager.mark_maintenance(
+                            g_host, g_port,
+                            reason=last_err,
+                            master_host=m_host,
+                            master_port=m_port,
+                            server_name=s_name,
+                        )
+
+        in_maint = self.is_server_in_maintenance()
 
         # === 2. Kiểm tra SpecialWatcher (SGD/Nhân Vật/Lì Xì) ===
-        if self.special_watcher and not self.special_watcher.is_running:
+        if not recovered_now and not self.is_paused and not in_maint and self.special_watcher and not self.special_watcher.is_running:
             logger.warning("[HEALTH CHECK] SpecialWatcher dừng, đang khởi động lại...")
             try:
                 self.special_watcher.start()
@@ -825,7 +907,14 @@ class PVTKMaster247:
                 logger.error(f"[HEALTH CHECK] Lỗi khởi động lại SpecialWatcher: {e}")
 
         # === 3. Kiểm tra OnlineRewardThread ===
-        if not self.is_event_running and self.online_reward_thread and not self.online_reward_thread.is_alive():
+        if (
+            not recovered_now
+            and not self.is_paused
+            and not in_maint
+            and not self.is_event_running
+            and self.online_reward_accounts
+            and (not self.online_reward_thread or not self.online_reward_thread.is_alive())
+        ):
             logger.warning("[HEALTH CHECK] OnlineRewardThread dừng, đang khởi động lại...")
             try:
                 self.start_online_rewards()
@@ -884,6 +973,13 @@ class PVTKMaster247:
         - 'thoat_lag' / '3' / 'Thoát lag': Cài đặt / H.Thống -> Thoát lag (Không yêu cầu level)
         """
         def _worker():
+            if self.is_server_in_maintenance():
+                msg = f"🛠 <b>Máy chủ đang bảo trì — không thể thực hiện dịch chuyển.</b>"
+                if callback:
+                    callback(msg)
+                elif self.telegram_bot:
+                    self.telegram_bot.send_message(msg)
+                return
             opt = (map_option or "").strip().lower()
 
             if any(k in opt for k in ["thoát lag", "thoat_lag", "thoat lag", "escape", "3"]):
@@ -1003,7 +1099,8 @@ class PVTKMaster247:
                 elif self.telegram_bot:
                     self.telegram_bot.send_message(err_msg)
             finally:
-                self.start_online_rewards()
+                if not self.is_paused and not self.is_server_in_maintenance():
+                    self.start_online_rewards()
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1080,6 +1177,11 @@ class PVTKMaster247:
         threading.Thread(target=_worker, daemon=True, name="Thread-EnterCityAll").start()
 
     def delete_items(self, keywords: List[str], callback: Optional[Callable[[str], None]] = None):
+        if self.is_paused or self.is_server_in_maintenance():
+            msg = "🛠 <b>Máy chủ đang bảo trì hoặc hệ thống đang tạm dừng — không thể bán vật phẩm.</b>"
+            if callback:
+                callback(msg)
+            return
         with self.event_lock:
             if self.is_event_running:
                 msg = "⚠️ Hiện đang có một sự kiện/tiến trình khác đang chạy. Vui lòng đợi hoàn tất."
@@ -1169,7 +1271,8 @@ class PVTKMaster247:
                 if callback: callback(err_msg)
             finally:
                 try:
-                    self.start_online_rewards()
+                    if not self.is_paused and not self.is_server_in_maintenance():
+                        self.start_online_rewards()
                 except Exception:
                     pass
                 with self.event_lock:
@@ -1268,6 +1371,7 @@ class PVTKMaster247:
         srv_cfg = self.config.get("server", {})
         srv_name = srv_cfg.get("name", "Tuyệt Vô Thần (Cụm 3)")
 
+        maint_info = self.get_maintenance_info()
         return {
             "server": srv_name,
             "uptime_str": uptime_str,
@@ -1280,7 +1384,9 @@ class PVTKMaster247:
             "online_reward_target": online_target,
             "luck_money_won_gold": total_won,
             "use_proxy": self.config.get("use_proxy", True),
-            "proxy_count": len(FreeProxyManager._proxies)
+            "proxy_count": len(FreeProxyManager._proxies),
+            "server_maintenance": bool(maint_info.get("is_maintenance", False)),
+            "maintenance_reason": str(maint_info.get("reason", "")),
         }
 
     def get_formatted_status_message(self, title: str = "BÁO CÁO TRẠNG THÁI HỆ THỐNG 24/7") -> str:
@@ -1350,9 +1456,19 @@ class PVTKMaster247:
         else:
             online_reward_desc = f"<b>{online_realtime}/{online_target}</b> acc đang giữ kết nối"
 
+        in_maint = bool(status_data.get("server_maintenance", False))
+        maint_reason = status_data.get("maintenance_reason", "")
+        maint_banner = (
+            f"🛠 <b>MÁY CHỦ ĐANG BẢO TRÌ:</b> Đã dừng toàn bộ luồng thuộc server này"
+            + (f" (<i>{html.escape(maint_reason)}</i>)" if maint_reason else "")
+            + "\n"
+            if in_maint
+            else ""
+        )
         msg = (
             f"📊 <b>{title}</b>\n"
             f"⏱ <i>Cập nhật: {curr_time}</i>\n"
+            + maint_banner
             + ("⏸ <b>CHẾ ĐỘ CHỜ:</b> Đang tạm dừng luồng game (gõ /khoi_dong hoặc /restart để chạy lại)\n" if self.is_paused else "")
             + "━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🌐 <b>Máy chủ:</b> {srv}\n"
@@ -1396,6 +1512,12 @@ class PVTKMaster247:
             self._stopped = True
         logger.info("🛑 Đang đóng toàn bộ hệ thống PVTK 24/7...")
         self.is_running = False
+        try:
+            from core.server_maintenance import ServerMaintenanceManager
+            ServerMaintenanceManager.unregister_stop_callback(self._maint_token)
+            self._maint_token = None
+        except Exception:
+            pass
         try:
             FreeProxyManager.stop_background_worker()
         except Exception:

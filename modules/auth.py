@@ -212,6 +212,22 @@ class AuthManager:
                     code = res.getByte()
                     if code == 0:
                         return conn
+                    err_text = ""
+                    try:
+                        if res.hasRemaining():
+                            err_text = res.getString()
+                    except Exception:
+                        err_text = ""
+                    if err_text:
+                        try:
+                            from core.server_maintenance import ServerMaintenanceManager
+                            if ServerMaintenanceManager.report_explicit_maintenance(
+                                game_host, game_port, reason=err_text
+                            ):
+                                conn.close()
+                                return None
+                        except Exception:
+                            pass
 
                 conn.close()
             except Exception:
