@@ -525,13 +525,13 @@ class PVTKMaster247:
                 self.online_reward_accounts = []
 
             self.accounts = self.special_accounts + self.online_reward_accounts
-            logger.info(f"🌐 [PROXY] {len(self.special_accounts)} Acc Đặc Biệt ({special_file}): Theo dõi SGD + Sàn NV + Đoạt Lì Xì (Vận hành qua Proxy).")
+            logger.info(f"🌐 [PROXY] {len(self.special_accounts)} Acc Đặc Biệt ({special_file}): Quét SGD + Sàn NV + Quà Online (Đoạt Lì Xì: ĐÃ TẮT | Không báo SGD lên Tele).")
             logger.info(f"🌐 [PROXY] {len(self.online_reward_accounts)} Acc Treo Online Nhận Quà: Vận hành qua Proxy.")
         else:
             self.special_accounts = [(acc[0], acc[1], acc[2] if len(acc) >= 3 else None) for acc in raw_special]
             self.online_reward_accounts = raw_online
             self.accounts = self.special_accounts + self.online_reward_accounts
-            logger.info(f"⚡ [IP CHÍNH] {len(self.special_accounts)} Acc Đặc Biệt ({special_file}): Theo dõi SGD + Sàn NV + Đoạt Lì Xì.")
+            logger.info(f"⚡ [IP CHÍNH] {len(self.special_accounts)} Acc Đặc Biệt ({special_file}): Quét SGD + Sàn NV + Quà Online (Đoạt Lì Xì: ĐÃ TẮT | Không báo SGD lên Tele).")
             logger.info(f"⚡ [IP CHÍNH] {len(self.online_reward_accounts)} Acc Treo Online Nhận Quà.")
 
     def start(self):
@@ -1418,19 +1418,17 @@ class PVTKMaster247:
         if special_total == 3:
             special_desc = (
                 f"👀 <b>3 Acc Đặc Biệt ({mode_tag}):</b> <b>{special_online}/3</b> acc đang trực chiến\n"
-                f"   • Acc 1 (thinht7113): Quét Sở Giao Dịch Vật Phẩm (SGD)\n"
-                f"   • Acc 2 (toilabaon): Quét Sở Nhân Vật\n"
-                f"   • Acc 3 (thinht7114): Chuyên Đoạt Lì Xì Kênh Thế Giới\n"
-                f"   • Cả 3 Acc: Đoạt Lì Xì ({mode_tag}) + Nhận Quà Online\n"
-                f"   🧧 <b>Tổng Vàng đã đoạt Lì Xì:</b> <b>+{won_gold:,} Vàng</b>"
+                f"   • Acc 1 (thinht7113): Quét Sở Giao Dịch Vật Phẩm (Đã tắt báo Tele)\n"
+                f"   • Acc 2 (toilabaon): Quét Sở Nhân Vật (Báo Tele Nhân Vật mới)\n"
+                f"   • Acc 3 (thinht7114): Treo Trực Tuyến + Quà Online\n"
+                f"   • Đoạt Lì Xì: <b>ĐÃ TẮT</b> (Cả 3 Acc vẫn giữ nhận Quà Online)"
             )
         else:
             special_desc = (
                 f"👀 <b>{special_total} Acc Đặc Biệt ({mode_tag}):</b> <b>{special_online}/{special_total}</b> acc đang trực chiến\n"
-                f"   • Acc 1: Quét Sở Giao Dịch Vật Phẩm (SGD)\n"
-                f"   • Acc 2: Quét Sở Nhân Vật\n"
-                f"   • Cả {special_total} Acc: Đoạt Lì Xì ({mode_tag}) + Nhận Quà Online\n"
-                f"   🧧 <b>Tổng Vàng đã đoạt Lì Xì:</b> <b>+{won_gold:,} Vàng</b>"
+                f"   • Acc 1: Quét Sở Giao Dịch Vật Phẩm (Đã tắt báo Tele)\n"
+                f"   • Acc 2: Quét Sở Nhân Vật (Báo Tele Nhân Vật mới)\n"
+                f"   • Đoạt Lì Xì: <b>ĐÃ TẮT</b>"
             )
 
         from modules.daily_history import DailyHistoryManager

@@ -57,7 +57,7 @@ class SpecialWatcherManager:
         self.is_running = True
         self.thread = threading.Thread(target=self._run_watcher, daemon=True, name="SpecialWatcherThread")
         self.thread.start()
-        print(f"[SPECIAL WATCHER] Đã khởi động {len(self.accounts)} Acc đặc biệt theo dõi & đoạt Lì Xì.")
+        print(f"[SPECIAL WATCHER] Đã khởi động {len(self.accounts)} Acc đặc biệt theo dõi Sở Nhân Vật & SGD (Đoạt Lì Xì: ĐÃ TẮT).")
 
     def _run_watcher(self):
         try:
@@ -88,13 +88,13 @@ class SpecialWatcherManager:
 
             self.watcher.load_accounts = _load_special_accounts
 
-            # Hook into on_luck_money_won to track total won gold and notify Telegram
-            orig_on_luck = self.watcher.on_luck_money_won
-            def hooked_on_luck_money_won(worker, gold_won, new_total_gold, sender_name, note):
-                self.total_won_gold += gold_won
-                orig_on_luck(worker, gold_won, new_total_gold, sender_name, note)
-
-            self.watcher.on_luck_money_won = hooked_on_luck_money_won
+            # [ĐÃ TẮT ĐOẠT LÌ XÌ] Tạm đóng hook thống kê đoạt lì xì
+            # orig_on_luck = self.watcher.on_luck_money_won
+            # def hooked_on_luck_money_won(worker, gold_won, new_total_gold, sender_name, note):
+            #     self.total_won_gold += gold_won
+            #     orig_on_luck(worker, gold_won, new_total_gold, sender_name, note)
+            #
+            # self.watcher.on_luck_money_won = hooked_on_luck_money_won
 
             # Start watcher main loop
             self.watcher.run()

@@ -447,14 +447,14 @@ class WatcherWorker:
     def get_role_display(self) -> str:
         scan_sec = int(getattr(self.manager, "scan_interval", 15.0))
         if self.role == "char":
-            return f"Theo Dõi Nhân Vật ({scan_sec}s) + Đoạt Lì Xì + Quà Online"
+            return f"Quét Nhân Vật ({scan_sec}s) + Quà Online"
         elif self.role == "item":
-            return f"Theo Dõi Vật Phẩm ({scan_sec}s - Săn Đồ) + Đoạt Lì Xì + Quà Online"
+            return f"Quét Sở Giao Dịch ({scan_sec}s - Không báo Tele) + Quà Online"
         elif self.role == "idle":
-            return "Treo Trực Tuyến + Đoạt Lì Xì + Quà Online"
+            return "Treo Trực Tuyến + Quà Online"
         elif self.role == "both":
-            return f"Theo Dõi Kép (NV {scan_sec}s + Đồ {scan_sec}s) + Đoạt Lì Xì + Quà Online"
-        return "Đoạt Lì Xì + Quà Online"
+            return f"Quét Kép (NV {scan_sec}s + Đồ {scan_sec}s) + Quà Online"
+        return "Quà Online"
 
     def is_lottery_due(self) -> bool:
         # Tài khoản accountsNV.txt được cấu hình cố định treo online 24/24, không ngắt phiên để rút thưởng
@@ -1208,11 +1208,12 @@ class WatcherWorker:
                     for _ in range(num_items):
                         pkt.getByte()
 
-                # Kiểm tra Lì Xì (flag 0x8000)
+                # Kiểm tra Lì Xì (flag 0x8000) — vẫn đọc đủ 8 byte để không lệch luồng gói tin chat
                 if flag & 0x8000:
-                    luck_money_id = pkt.getLong()
-                    if luck_money_id:
-                        self.manager.broadcast_luck_money(luck_money_id, player_name, player_id, content)
+                    _luck_money_id = pkt.getLong()
+                    # [ĐÃ TẮT ĐOẠT LÌ XÌ] Tạm đóng tính năng tự động đoạt lì xì theo yêu cầu người dùng
+                    # if _luck_money_id:
+                    #     self.manager.broadcast_luck_money(_luck_money_id, player_name, player_id, content)
 
                 if flag & 0x08:
                     num_missions = pkt.getByte()
@@ -1227,42 +1228,43 @@ class WatcherWorker:
 
     def snatch_luck_money(self, luck_id: int, sender_name: str, sender_id: int, note: str):
         """
-        Gửi yêu cầu đoạt lì xì (Opcode 0x34F6 action 2).
-        CHỈ IN RA MÀN HÌNH KHI ĐOẠT THÀNH CÔNG (res_code >= 0) theo đúng yêu cầu!
+        [ĐÃ TẮT] Yêu cầu đoạt lì xì (Opcode 0x34F6 action 2).
         """
-        if luck_id in self.claimed_luck_money_ids:
-            return
-        self.claimed_luck_money_ids.add(luck_id)
-
-        if not self.conn or not self.conn.is_connected:
-            return
-
-        if getattr(self, "is_event_busy", False):
-            return
-
-        try:
-            msg = Message(0x34F6)
-            msg.putByte(2)
-            msg.putLong(luck_id)
-
-            if not self.conn.send_message(msg):
-                return
-
-            resp = self.wait_for_packet(0x34F6, timeout=2.5)
-            if not resp:
-                return
-
-            res_code = resp.getByte()
-            if res_code >= 0:
-                gold_won = resp.getInt()
-                new_total_gold = resp.getInt()
-                self.total_won_gold += gold_won
-                self.current_gold = new_total_gold
-                self.manager.on_luck_money_won(self, gold_won, new_total_gold, sender_name, note)
-            else:
-                pass
-        except Exception:
-            pass
+        return
+        # [ĐÃ TẮT ĐOẠT LÌ XÌ]
+        # if luck_id in self.claimed_luck_money_ids:
+        #     return
+        # self.claimed_luck_money_ids.add(luck_id)
+        #
+        # if not self.conn or not self.conn.is_connected:
+        #     return
+        #
+        # if getattr(self, "is_event_busy", False):
+        #     return
+        #
+        # try:
+        #     msg = Message(0x34F6)
+        #     msg.putByte(2)
+        #     msg.putLong(luck_id)
+        #
+        #     if not self.conn.send_message(msg):
+        #         return
+        #
+        #     resp = self.wait_for_packet(0x34F6, timeout=2.5)
+        #     if not resp:
+        #         return
+        #
+        #     res_code = resp.getByte()
+        #     if res_code >= 0:
+        #         gold_won = resp.getInt()
+        #         new_total_gold = resp.getInt()
+        #         self.total_won_gold += gold_won
+        #         self.current_gold = new_total_gold
+        #         self.manager.on_luck_money_won(self, gold_won, new_total_gold, sender_name, note)
+        #     else:
+        #         pass
+        # except Exception:
+        #     pass
 
     def query_current_gold(self) -> int:
         """Truy vấn số KNB (vàng) thực tế hiện có của nhân vật."""
@@ -1682,7 +1684,7 @@ class MultiAccountMarketWatcher:
         """Nạp cấu hình market_watcher từ config_247.json (cache theo mtime)."""
         defaults: Dict[str, Any] = {
             "scan_interval_sec": 15.0,
-            "item_notify": True,
+            "item_notify": False,
             "notify_mode": "deals_only",
             "item_min_grade": 0,
             "tracked_categories": ["Tất cả"],
@@ -1769,14 +1771,15 @@ class MultiAccountMarketWatcher:
         return accounts_with_proxy
 
     def broadcast_luck_money(self, luck_id: int, sender_name: str, sender_id: int, note: str):
-        """Kích hoạt tất cả Worker đang online cùng phóng gói tin đoạt Lì Xì ngay lập tức!"""
-        for w in self.workers:
-            if w.is_connected and w.conn:
-                threading.Thread(
-                    target=w.snatch_luck_money,
-                    args=(luck_id, sender_name, sender_id, note),
-                    daemon=True
-                ).start()
+        """[ĐÃ TẮT ĐOẠT LÌ XÌ] Không phát lệnh đoạt Lì Xì tới các Worker."""
+        return
+        # for w in self.workers:
+        #     if w.is_connected and w.conn:
+        #         threading.Thread(
+        #             target=w.snatch_luck_money,
+        #             args=(luck_id, sender_name, sender_id, note),
+        #             daemon=True
+        #         ).start()
 
     def clear_in_place_line(self):
         """Xóa sạch dòng trạng thái tại chỗ trước khi in dòng log mới."""
@@ -1792,31 +1795,32 @@ class MultiAccountMarketWatcher:
             self.in_place_active = False
 
     def on_luck_money_won(self, worker: WatcherWorker, gold_won: int, new_total_gold: int, sender_name: str, note: str):
-        """CHỈ HIỂN THỊ KHI ĐOẠT THÀNH CÔNG VÀ NÊU RÕ TÀI KHOẢN NÀO ĐÃ ĐOẠT ĐƯỢC."""
-        with self.print_lock:
-            self.clear_in_place_line()
-
-            curr_time = time.strftime("%H:%M:%S")
-            char_name = worker.char_info.name if worker.char_info else f"Acc {worker.idx}"
-            sender_display = sender_name if sender_name else "Người chơi"
-            note_display = note if note else "Không có lời nhắn"
-
-            print(f"[{curr_time}] \033[92m🎉 [ACC {worker.idx}: {worker.user} | {char_name}] ĐOẠT LÌ XÌ THÀNH CÔNG!\033[0m "
-                  f"Nhận được: \033[93m+{gold_won:,} VÀNG\033[0m (Tổng hiện có: \033[93m{new_total_gold:,} Vàng\033[0m) | "
-                  f"Người phát: \033[96m{sender_display}\033[0m | Lời nhắn: '\033[95m{note_display}\033[0m'", flush=True)
-
-            s_char = html.escape(str(char_name))
-            s_user = html.escape(str(worker.user))
-            s_sender = html.escape(str(sender_display))
-            s_note = html.escape(str(note_display))
-            WindowsNotifier.send_toast(
-                f"🧧 [{s_char}] ĐOẠT LÌ XÌ THÀNH CÔNG!",
-                f"• Nhân vật: <b>{s_char}</b> (Acc: <code>{s_user}</code>)\n"
-                f"• Số Vàng nhận: <b>+{gold_won:,} VÀNG</b>\n"
-                f"• Tổng Vàng hiện tại: <b>{new_total_gold:,} Vàng</b>\n"
-                f"• Người phát: <code>{s_sender}</code>\n"
-                f"• Lời chúc: <i>'{s_note}'</i>"
-            )
+        """[ĐÃ TẮT ĐOẠT LÌ XÌ] Tạm đóng hiển thị/thông báo Telegram đoạt Lì Xì."""
+        return
+        # with self.print_lock:
+        #     self.clear_in_place_line()
+        #
+        #     curr_time = time.strftime("%H:%M:%S")
+        #     char_name = worker.char_info.name if worker.char_info else f"Acc {worker.idx}"
+        #     sender_display = sender_name if sender_name else "Người chơi"
+        #     note_display = note if note else "Không có lời nhắn"
+        #
+        #     print(f"[{curr_time}] \033[92m🎉 [ACC {worker.idx}: {worker.user} | {char_name}] ĐOẠT LÌ XÌ THÀNH CÔNG!\033[0m "
+        #           f"Nhận được: \033[93m+{gold_won:,} VÀNG\033[0m (Tổng hiện có: \033[93m{new_total_gold:,} Vàng\033[0m) | "
+        #           f"Người phát: \033[96m{sender_display}\033[0m | Lời nhắn: '\033[95m{note_display}\033[0m'", flush=True)
+        #
+        #     s_char = html.escape(str(char_name))
+        #     s_user = html.escape(str(worker.user))
+        #     s_sender = html.escape(str(sender_display))
+        #     s_note = html.escape(str(note_display))
+        #     WindowsNotifier.send_toast(
+        #         f"🧧 [{s_char}] ĐOẠT LÌ XÌ THÀNH CÔNG!",
+        #         f"• Nhân vật: <b>{s_char}</b> (Acc: <code>{s_user}</code>)\n"
+        #         f"• Số Vàng nhận: <b>+{gold_won:,} VÀNG</b>\n"
+        #         f"• Tổng Vàng hiện tại: <b>{new_total_gold:,} Vàng</b>\n"
+        #         f"• Người phát: <code>{s_sender}</code>\n"
+        #         f"• Lời chúc: <i>'{s_note}'</i>"
+        #     )
 
     def notify_npc_error_telegram(self, worker: WatcherWorker, target_npc: str, error_detail: str):
         """Gửi thông báo lỗi lên Telegram khi không tìm thấy NPC tại Tân Nguyệt Trấn."""
@@ -1956,7 +1960,8 @@ class MultiAccountMarketWatcher:
         return title, line1, "\n".join(lines2)
 
     def notify_new_items(self, grouped: List[Dict[str, Any]], total_count: int = 0):
-        """Gửi thông báo Telegram khi có Kèo Rẻ / Watchlist (hoặc thêm đồ mới nếu bật notify_mode='all')."""
+        """[ĐÃ TẮT THÔNG BÁO SGD LÊN TELEGRAM] Vẫn quét SGD & lưu dữ liệu giá, nhưng không gửi vật phẩm lên Telegram."""
+        return
         if not grouped:
             return
 
@@ -2491,12 +2496,11 @@ class MultiAccountMarketWatcher:
         )
 
         print("\n" + "=" * 80)
-        print("  GIÁM SÁT SỞ GIAO DỊCH & ĐOẠT LÌ XÌ ĐA TÀI KHOẢN (5 ACC)")
-        print("  - Acc 1: Theo dõi Sở Giao Dịch Vật Phẩm (SGD - chu kỳ 30s) + Đoạt Lì Xì")
-        print("  - Acc 2: Theo dõi Sở Giao Dịch Nhân Vật (chu kỳ 30s) + Đoạt Lì Xì")
-        print("  - Acc 3, 4, 5: Treo trực tuyến giữ kết nối thế giới + Đoạt Lì Xì")
-        print("  - 🧧 TẤT CẢ ACC ĐỒNG LOẠT ĐOẠT LÌ XÌ THẾ GIỚI KHI CÓ NGƯỜI PHÁT")
-        print("  - Gửi thông báo ngay về Telegram khi đoạt được Lì Xì hoặc phát hiện đồ rẻ / NV mới")
+        print("  GIÁM SÁT SỞ GIAO DỊCH & NHÂN VẬT ĐA TÀI KHOẢN (ĐOẠT LÌ XÌ: ĐÃ TẮT)")
+        print("  - Acc 1: Quét Sở Giao Dịch Vật Phẩm (SGD - lưu giá, không gửi Tele) + Quà Online")
+        print("  - Acc 2: Quét Sở Giao Dịch Nhân Vật (Gửi thông báo Telegram) + Quà Online")
+        print("  - Acc 3: Treo trực tuyến + Quà Online (Đoạt Lì Xì: ĐÃ TẮT)")
+        print("  - Gửi thông báo lên Telegram CHỈ cho Nhân Vật mới xuất hiện trên sàn")
         print("=" * 80 + "\n")
 
         accounts = self.load_accounts()
@@ -2551,7 +2555,7 @@ class MultiAccountMarketWatcher:
             t.start()
             time.sleep(0.4)
 
-        print("\n\033[92m[THEO DÕI HOẠT ĐỘNG]\033[0m Tất cả tài khoản đã sẵn sàng! Đang quét chợ & trực chiến Lì Xì...\n")
+        print("\n\033[92m[THEO DÕI HOẠT ĐỘNG]\033[0m Tất cả tài khoản đã sẵn sàng! Đang quét SGD Vật phẩm & Nhân vật...\n")
 
         try:
             while self.is_running and not self.is_server_in_maintenance():
