@@ -126,9 +126,10 @@ class ItemDeleterRunner(CharacterLoopRunner):
         keywords: List[str],
         thread_name: str = "Tài khoản",
         max_retries: int = 10,
-        max_workers: Optional[int] = None
+        max_workers: Optional[int] = None,
+        stop_event: Optional[threading.Event] = None,
     ):
-        super().__init__(accounts=accounts, thread_name=thread_name, max_retries=max_retries, max_workers=max_workers)
+        super().__init__(accounts=accounts, thread_name=thread_name, max_retries=max_retries, max_workers=max_workers, stop_event=stop_event)
         self.keywords = keywords
 
     def process_character(self, game_conn, char, task: Tuple, char_tag: str, account_result: Dict[str, Any]):
@@ -233,7 +234,7 @@ class ItemDeleterRunner(CharacterLoopRunner):
         })
 
 
-def run_all_item_deleter(accounts: List[Tuple], keywords: List[str], max_workers: int = None):
+def run_all_item_deleter(accounts: List[Tuple], keywords: List[str], max_workers: int = None, stop_event: Optional[threading.Event] = None):
     total_accs = len(accounts)
     kw_display = ", ".join([f"'{k}'" for k in keywords])
     
@@ -255,7 +256,8 @@ def run_all_item_deleter(accounts: List[Tuple], keywords: List[str], max_workers
         keywords=keywords,
         thread_name="Tài khoản",
         max_retries=10,
-        max_workers=max_workers
+        max_workers=max_workers,
+        stop_event=stop_event,
     )
     all_results = runner.run_all()
     

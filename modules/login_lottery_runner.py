@@ -376,13 +376,14 @@ class LoginLotteryRunner(BaseAccountRunner):
     Processes all characters with level >= min_level (default 35).
     Automatically reconnects if the socket requires a fresh session per character.
     """
-    def __init__(self, accounts: List[Tuple], min_level: int = 35, max_workers: int = None):
+    def __init__(self, accounts: List[Tuple], min_level: int = 35, max_workers: int = None, stop_event: Optional[threading.Event] = None):
         super().__init__(
             accounts=accounts,
             thread_name="RútLogin",
             max_retries=5,
             proxy_rotation=True,
-            max_workers=max_workers
+            max_workers=max_workers,
+            stop_event=stop_event,
         )
         self.min_level = min_level
 
@@ -447,6 +448,10 @@ class LoginLotteryRunner(BaseAccountRunner):
                         return
 
                     # Reconnect clean game session for this character
+                    if self.is_server_stopped(g_host, g_port):
+                        account_result["error"] = "Dừng bởi người dùng" if self.is_stopped() else "Máy chủ đang bảo trì"
+                        account_result["completed"] = False
+                        return
                     try:
                         if active_conn:
                             self._untrack_server_conn(server_key, active_conn)
@@ -454,13 +459,21 @@ class LoginLotteryRunner(BaseAccountRunner):
                             except Exception: pass
                             active_conn = None
                         new_conn, new_ls = AuthManager.reconnect_game_session(
-                            g_host, g_port, m_host, m_port, username, password, proxy=proxy
+                            g_host,
+                            g_port,
+                            m_host,
+                            m_port,
+                            username,
+                            password,
+                            proxy=proxy,
+                            stop_event=self._get_stop_events_for_server(server_key),
+                            server_key=server_key,
                         )
                         if self.is_server_stopped(g_host, g_port):
                             if new_conn:
                                 try: new_conn.close()
                                 except Exception: pass
-                            account_result["error"] = "Máy chủ đang bảo trì"
+                            account_result["error"] = "Dừng bởi người dùng" if self.is_stopped() else "Máy chủ đang bảo trì"
                             account_result["completed"] = False
                             return
                         if new_conn:
@@ -492,7 +505,8 @@ class LoginLotteryRunner(BaseAccountRunner):
                                 use_proxy=self.proxy_rotation,
                             )
                     except Exception as e_recon:
-                        self.log(f"{char_tag} [LỖI KẾT NỐI LẠI] {e_recon}")
+                        if not self.is_server_stopped(g_host, g_port):
+                            self.log(f"{char_tag} [LỖI KẾT NỐI LẠI] {e_recon}")
                         if active_conn:
                             self._untrack_server_conn(server_key, active_conn)
                             try: active_conn.close()
@@ -594,7 +608,7 @@ class LoginLotteryRunner(BaseAccountRunner):
             account_result["error"] = f"Còn {len(failed_chars)}/{len(eligible_chars)} nhân vật chưa hoàn thành"
 
 
-def run_all_login_lottery_accounts(accounts: List[Tuple], min_level: int = 35, max_workers: int = None) -> List[Dict[str, Any]]:
+def run_all_login_lottery_accounts(accounts: List[Tuple], min_level: int = 35, max_workers: int = None, stop_event: Optional[threading.Event] = None) -> List[Dict[str, Any]]:
     """
     Executes automated login lottery draw across all target accounts.
     """
@@ -607,7 +621,7 @@ def run_all_login_lottery_accounts(accounts: List[Tuple], min_level: int = 35, m
     log(f"   Tổng số tài khoản: {total} acc | Số luồng thực thi: {workers} luồng")
     log(f"{'=' * 80}\n")
 
-    runner = LoginLotteryRunner(accounts=accounts, min_level=min_level, max_workers=workers)
+    runner = LoginLotteryRunner(accounts=accounts, min_level=min_level, max_workers=workers, stop_event=stop_event)
     results = runner.run_all()
 
     elapsed = round(time.time() - start_t, 1)

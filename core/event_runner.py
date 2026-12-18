@@ -23,7 +23,9 @@ Usage:
 
 import time
 import html
+import inspect
 import logging
+import threading
 from typing import Optional, Callable, List, Tuple, Any, Dict
 
 logger = logging.getLogger("PVTK_247")
@@ -110,12 +112,16 @@ def run_event(
         _send(automation, callback, msg)
         return
 
+    event_stop = threading.Event()
     with automation.event_lock:
         if automation.is_event_running:
             msg = "⚠️ Hiện đang có một sự kiện/tiến trình khác đang chạy. Vui lòng đợi hoàn tất."
             _send(automation, callback, msg)
             return
         automation.is_event_running = True
+        automation.current_event_name = event_name
+        automation.current_event_stop_event = event_stop
+        automation.current_event_thread = threading.current_thread()
 
     try:
         start_t = time.time()
@@ -138,7 +144,10 @@ def run_event(
         # --- 4. Tạm dừng luồng treo online (giải phóng socket) ---
         logger.info(f"⏸ [{event_name}] Tạm dừng luồng treo online nhận quà...")
         automation.stop_online_rewards_temporarily(timeout=6.0)
-        time.sleep(1.0)
+        if event_stop.wait(timeout=1.0) or getattr(automation, "is_paused", False):
+            event_stop.set()
+            logger.info(f"🛑 [{event_name}] Đã nhận lệnh dừng trước khi chạy batch.")
+            return
 
         # --- 5. Tính max_workers + chạy batch function ---
         max_w = get_max_workers(automation, total_accounts)
@@ -146,9 +155,18 @@ def run_event(
 
         summary = None
         try:
-            summary = batch_fn(target_accounts, max_w)
+            sig = inspect.signature(batch_fn)
+            has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+            if has_varargs or len(sig.parameters) >= 3:
+                summary = batch_fn(target_accounts, max_w, event_stop)
+            else:
+                summary = batch_fn(target_accounts, max_w)
         except Exception as ex_run:
             logger.error(f"[{event_name} BATCH ERR] {ex_run}")
+
+        if event_stop.is_set() or getattr(automation, "is_paused", False):
+            logger.info(f"🛑 [{event_name}] Sự kiện đã bị dừng giữa chừng bởi lệnh dừng.")
+            return
 
         # --- 6. Tạo báo cáo + gửi kết quả ---
         elapsed = round(time.time() - start_t, 1)
@@ -161,7 +179,7 @@ def run_event(
         logger.error(err_msg, exc_info=True)
         _send(automation, callback, err_msg)
     finally:
-        # --- 7. Luôn khởi động lại online rewards (nếu không bảo trì/tạm dừng) + giải phóng lock ---
+        # --- 7. Luôn khởi động lại online rewards (nếu không bảo trì/tạm dừng/bị hủy bởi /stop) + giải phóng lock ---
         try:
             in_maint = hasattr(automation, "is_server_in_maintenance") and automation.is_server_in_maintenance()
             if not getattr(automation, "is_paused", False) and not in_maint:
@@ -173,6 +191,9 @@ def run_event(
             logger.error(f"Lỗi khởi động lại luồng treo online: {e_res}")
         with automation.event_lock:
             automation.is_event_running = False
+            automation.current_event_name = ""
+            automation.current_event_stop_event = None
+            automation.current_event_thread = None
 
 
 def _send(automation, callback, msg):

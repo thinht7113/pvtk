@@ -348,12 +348,20 @@ class TelegramBot:
 
     def cancel_all_running_tasks(self) -> List[Dict[str, Any]]:
         stopped = []
+        stop_events = []
         with self.running_tasks_lock:
             for tid, tinfo in list(self.running_tasks.items()):
                 stop_ev = tinfo.get("stop_event")
                 if stop_ev and not stop_ev.is_set():
                     stop_ev.set()
+                    stop_events.append(stop_ev)
                     stopped.append(tinfo)
+        if stop_events:
+            try:
+                from core.network import graceful_shutdown_matching
+                graceful_shutdown_matching(stop_event=stop_events)
+            except Exception:
+                pass
         return stopped
 
     def _process_cancel(self, chat_id: str, cb_id: Optional[str] = None):
@@ -439,6 +447,11 @@ class TelegramBot:
             ev_stop = getattr(self.context, "current_event_stop_event", None)
             if ev_stop and not ev_stop.is_set():
                 ev_stop.set()
+                try:
+                    from core.network import graceful_shutdown_matching
+                    graceful_shutdown_matching(stop_event=ev_stop)
+                except Exception:
+                    pass
                 cancelled_items.append(("event", f"Sự kiện: <b>{ev_name}</b> -> 🛑 <i>Đã phát tín hiệu dừng sự kiện!</i>"))
 
         # 4. Trả lời người dùng
@@ -1840,18 +1853,26 @@ class TelegramBot:
             ).start()
         else:
             accounts = self.context.get_active_accounts()
+            stop_ev = threading.Event()
+            task_id = self.register_running_task("exp_nv", "Sử Dụng Vé EXP Nhân Vật", stop_ev, {"total": len(accounts)})
             self.send_message(f"⚡ Đang kiểm tra và sử dụng Vé EXP Nhân Vật (Khóa) cho <b>{len(accounts)} acc</b>...", chat_id)
 
             def _do():
                 try:
                     from modules.bag_cleaner import run_all_exp_nv
                     from modules.free_proxy import FreeProxyManager
-                    proxy_accounts = FreeProxyManager.assign_proxies_to_accounts(accounts)
-                    summary = run_all_exp_nv(proxy_accounts, max_workers=30)
+                    proxy_accounts = FreeProxyManager.assign_proxies_to_accounts(accounts, stop_event=stop_ev)
+                    summary = run_all_exp_nv(proxy_accounts, max_workers=30, stop_event=stop_ev)
+                    if stop_ev.is_set():
+                        self.send_message("🛑 <b>Tiến trình sử dụng Vé EXP đã dừng theo lệnh /huy!</b>", chat_id)
+                        return
                     report_msg = self._format_exp_nv_report(summary)
                     self.send_message(report_msg, chat_id)
                 except Exception as e:
-                    self.send_message(f"❌ <b>Lỗi sử dụng vé EXP:</b> {e}", chat_id)
+                    if not stop_ev.is_set():
+                        self.send_message(f"❌ <b>Lỗi sử dụng vé EXP:</b> {e}", chat_id)
+                finally:
+                    self.unregister_running_task(task_id)
 
             threading.Thread(target=_do, daemon=True).start()
 

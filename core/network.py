@@ -16,18 +16,51 @@ from core.message import Message
 
 active_connections: "weakref.WeakSet[PVTKConnection]" = weakref.WeakSet()
 active_conn_lock = threading.Lock()
+global_pause_event = threading.Event()
 
-def graceful_shutdown_all():
-    """
-    Called by shutdown / signal handler on Ctrl+C or SIGTERM.
-    Attempts non-blocking 0x0003 (Leave Character) on connected sockets,
-    then forcefully closes all tracked connections (including mid-connect sockets)
-    without blocking so blocked worker threads return immediately.
-    """
-    with active_conn_lock:
-        conns = list(active_connections)
-        active_connections.clear()
+
+def _normalize_stop_events(stop_event: Any = None) -> Tuple[threading.Event, ...]:
+    """Converts None, a threading.Event, or an iterable of Events into a clean tuple."""
+    if stop_event is None:
+        return ()
+    if hasattr(stop_event, "is_set"):
+        return (stop_event,)
+    try:
+        return tuple(ev for ev in stop_event if ev is not None and hasattr(ev, "is_set"))
+    except TypeError:
+        return ()
+
+
+def _is_server_in_maintenance_by_key(server_key: Optional[str]) -> bool:
+    if not server_key or ":" not in str(server_key):
+        return False
+    try:
+        host, port_str = str(server_key).rsplit(":", 1)
+        port = int(port_str)
+        from core.server_maintenance import ServerMaintenanceManager
+        return ServerMaintenanceManager.is_in_maintenance(game_host=host, game_port=port)
+    except Exception:
+        return False
+
+
+def is_stop_requested(stop_event: Any = None, server_key: Optional[str] = None) -> bool:
+    """Returns True if global pause, any passed stop_event, or target server maintenance is active."""
+    if global_pause_event.is_set():
+        return True
+    for ev in _normalize_stop_events(stop_event):
+        try:
+            if ev.is_set():
+                return True
+        except Exception:
+            pass
+    if server_key and _is_server_in_maintenance_by_key(server_key):
+        return True
+    return False
+
+
+def _close_connections(conns) -> int:
     logout_packet = struct.pack(">Hh", 4, 3)
+    closed_count = 0
     for conn in conns:
         try:
             sock = getattr(conn, "sock", None)
@@ -38,8 +71,58 @@ def graceful_shutdown_all():
                 except Exception:
                     pass
             conn.close()
+            closed_count += 1
         except Exception:
             pass
+    return closed_count
+
+
+def graceful_shutdown_all() -> int:
+    """
+    Called by shutdown / signal handler on Ctrl+C, SIGTERM, or /stop.
+    Attempts non-blocking 0x0003 (Leave Character) on connected sockets,
+    then forcefully closes all tracked connections (including mid-connect sockets)
+    without blocking so blocked worker threads return immediately.
+    """
+    with active_conn_lock:
+        conns = list(active_connections)
+        active_connections.clear()
+    return _close_connections(conns)
+
+
+def graceful_shutdown_matching(stop_event: Any = None, server_key: Optional[str] = None) -> int:
+    """
+    Forcefully closes only active connections tagged with matching stop_event(s) or server_key.
+    Used when cancelling an event (/huy) or halting threads on a server entering maintenance.
+    """
+    target_events = _normalize_stop_events(stop_event)
+    target_ids = {id(ev) for ev in target_events}
+    norm_key = str(server_key).strip().lower() if server_key else None
+    if not target_ids and not norm_key:
+        return 0
+
+    matched = []
+    with active_conn_lock:
+        for conn in list(active_connections):
+            conn_key = getattr(conn, "server_key", None)
+            conn_events = getattr(conn, "stop_events", ())
+            key_match = bool(norm_key and conn_key and conn_key == norm_key)
+            ev_match = bool(target_ids and any(id(ev) in target_ids for ev in conn_events))
+            if key_match or ev_match:
+                matched.append(conn)
+                active_connections.discard(conn)
+    return _close_connections(matched)
+
+
+def pause_all_game_connections() -> int:
+    """Marks global pause active so new connects abort immediately and closes all active sockets."""
+    global_pause_event.set()
+    return graceful_shutdown_all()
+
+
+def resume_all_game_connections():
+    """Clears the global pause gate before resuming or starting automation loops."""
+    global_pause_event.clear()
 
 def parse_proxy_string(proxy_str: str) -> Dict[str, Any]:
     """
@@ -220,11 +303,21 @@ def _connect_http_tunnel(sock: socket.socket, target_host: str, target_port: int
 class PVTKConnection:
     MAX_RX_BUF_BYTES = 1024 * 1024  # 1 MB cap per connection
 
-    def __init__(self, host: str, port: int, timeout: float = 15.0, proxy: Optional[str] = None):
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        timeout: float = 15.0,
+        proxy: Optional[str] = None,
+        stop_event: Optional[Any] = None,
+        server_key: Optional[str] = None,
+    ):
         self.host = host
         self.port = port
         self.timeout = timeout
         self.proxy = proxy
+        self.stop_events: Tuple[threading.Event, ...] = _normalize_stop_events(stop_event)
+        self.server_key: Optional[str] = str(server_key).strip().lower() if server_key else None
         self.sock: Optional[socket.socket] = None
         self.is_connected = False
         self._closed = False
@@ -236,6 +329,8 @@ class PVTKConnection:
 
     def connect(self) -> bool:
         self.close()
+        if is_stop_requested(self.stop_events, self.server_key):
+            return False
         try:
             self._closed = False
             self._rx_buf = bytearray()
@@ -247,6 +342,10 @@ class PVTKConnection:
             # Register before blocking connect() so shutdown can abort stalled handshakes
             with active_conn_lock:
                 active_connections.add(self)
+            if is_stop_requested(self.stop_events, self.server_key):
+                self.is_connected = False
+                self.close()
+                return False
 
             if self.proxy:
                 # Tunnel through proxy
@@ -276,7 +375,7 @@ class PVTKConnection:
                                     old_sock.close()
                                 except Exception:
                                     pass
-                            if self._closed:
+                            if self._closed or is_stop_requested(self.stop_events, self.server_key):
                                 return False
                             self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                             self.sock.settimeout(self.timeout)
@@ -285,14 +384,14 @@ class PVTKConnection:
                         except Exception:
                             success = False
 
-                if not success or self._closed:
+                if not success or self._closed or is_stop_requested(self.stop_events, self.server_key):
                     self.is_connected = False
                     self.close()
                     return False
             else:
                 # Direct connection
                 self.sock.connect((self.host, self.port))
-                if self._closed:
+                if self._closed or is_stop_requested(self.stop_events, self.server_key):
                     self.is_connected = False
                     self.close()
                     return False

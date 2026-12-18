@@ -23,13 +23,31 @@ if sys.platform == "win32":
         pass
 
 from core.message import Message
-from core.network import PVTKConnection
+from core.network import PVTKConnection, is_stop_requested
 import core.protocol as proto
 from core.device_faker import DeviceFaker
 from core.captcha_solver import CaptchaSolver
 
 # Controlled-concurrency semaphore (10 parallel logins) to avoid Master Gateway backlog drop
 MASTER_LOGIN_SEMAPHORE = threading.Semaphore(10)
+
+
+def _sleep_interruptible(seconds: float, stop_event=None, server_key: Optional[str] = None) -> bool:
+    """Sleeps in short slices; returns True immediately if stop/pause/maintenance is requested."""
+    if is_stop_requested(stop_event, server_key):
+        return True
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return is_stop_requested(stop_event, server_key)
+        if hasattr(stop_event, "wait"):
+            if stop_event.wait(timeout=min(0.05, remaining)):
+                return True
+        else:
+            time.sleep(min(0.05, remaining))
+        if is_stop_requested(stop_event, server_key):
+            return True
 
 
 class CharacterInfo:
@@ -91,23 +109,48 @@ class AuthManager:
         return accounts
 
     @staticmethod
-    def master_login(master_host: str, master_port: int, username: str, password: str, max_retries: int = 2, proxy: Optional[str] = None) -> Tuple[Optional[Tuple[int, int, int]], str]:
+    def master_login(
+        master_host: str,
+        master_port: int,
+        username: str,
+        password: str,
+        max_retries: int = 2,
+        proxy: Optional[str] = None,
+        stop_event=None,
+        server_key: Optional[str] = None,
+    ) -> Tuple[Optional[Tuple[int, int, int]], str]:
         """
         Connects to Master Gateway server, sends version check (0x1388) and login (0x138A) with retry.
         Uses high-throughput concurrency semaphore (3 parallel) so multi-threaded workers log in smoothly without gateway drops.
         Uses DeviceFaker to generate a realistic, unique mobile device profile for each account.
         Returns: ((ukey, session_id, login_setting), error_message)
         """
+        if is_stop_requested(stop_event, server_key):
+            return None, "Đã dừng theo yêu cầu"
+
         dev = DeviceFaker.get_device_fingerprint(username)
 
         with MASTER_LOGIN_SEMAPHORE:
-            time.sleep(random.uniform(0.15, 0.40))
+            if _sleep_interruptible(random.uniform(0.15, 0.40), stop_event, server_key):
+                return None, "Đã dừng theo yêu cầu"
             for attempt in range(max_retries):
-                conn = PVTKConnection(master_host, master_port, timeout=8.0, proxy=proxy)
+                if is_stop_requested(stop_event, server_key):
+                    return None, "Đã dừng theo yêu cầu"
+                conn = PVTKConnection(
+                    master_host,
+                    master_port,
+                    timeout=8.0,
+                    proxy=proxy,
+                    stop_event=stop_event,
+                    server_key=server_key,
+                )
                 if not conn.connect():
                     conn.close()
+                    if is_stop_requested(stop_event, server_key):
+                        return None, "Đã dừng theo yêu cầu"
                     if attempt < max_retries - 1:
-                        time.sleep(0.8 + random.uniform(0.2, 0.5))
+                        if _sleep_interruptible(0.8 + random.uniform(0.2, 0.5), stop_event, server_key):
+                            return None, "Đã dừng theo yêu cầu"
                         continue
                     return None, f"Không thể kết nối tới Master Server {master_host}:{master_port}"
 
@@ -122,15 +165,21 @@ class AuthManager:
                     msg_ver.putByte(0)
 
                     if not conn.send_message(msg_ver):
+                        if is_stop_requested(stop_event, server_key):
+                            return None, "Đã dừng theo yêu cầu"
                         if attempt < max_retries - 1:
-                            time.sleep(0.6 + random.uniform(0.1, 0.4))
+                            if _sleep_interruptible(0.6 + random.uniform(0.1, 0.4), stop_event, server_key):
+                                return None, "Đã dừng theo yêu cầu"
                             continue
                         return None, "Gửi gói tin Kiểm tra phiên bản thất bại"
 
                     res_ver = conn.receive_message(timeout=7.0)
                     if not res_ver:
+                        if is_stop_requested(stop_event, server_key):
+                            return None, "Đã dừng theo yêu cầu"
                         if attempt < max_retries - 1:
-                            time.sleep(0.6 + random.uniform(0.1, 0.4))
+                            if _sleep_interruptible(0.6 + random.uniform(0.1, 0.4), stop_event, server_key):
+                                return None, "Đã dừng theo yêu cầu"
                             continue
                         return None, "Không nhận được phản hồi kiểm tra phiên bản"
 
@@ -143,15 +192,21 @@ class AuthManager:
                     msg_login.putString(dev["handset"])
 
                     if not conn.send_message(msg_login):
+                        if is_stop_requested(stop_event, server_key):
+                            return None, "Đã dừng theo yêu cầu"
                         if attempt < max_retries - 1:
-                            time.sleep(0.6 + random.uniform(0.1, 0.4))
+                            if _sleep_interruptible(0.6 + random.uniform(0.1, 0.4), stop_event, server_key):
+                                return None, "Đã dừng theo yêu cầu"
                             continue
                         return None, "Gửi gói tin Đăng nhập thất bại"
 
                     res_login = conn.receive_message(timeout=8.0)
                     if not res_login:
+                        if is_stop_requested(stop_event, server_key):
+                            return None, "Đã dừng theo yêu cầu"
                         if attempt < max_retries - 1:
-                            time.sleep(0.6 + random.uniform(0.1, 0.4))
+                            if _sleep_interruptible(0.6 + random.uniform(0.1, 0.4), stop_event, server_key):
+                                return None, "Đã dừng theo yêu cầu"
                             continue
                         return None, "Không nhận được phản hồi đăng nhập"
 
@@ -166,14 +221,20 @@ class AuthManager:
                             err_msg = res_login.getString() if res_login.hasRemaining() else f"Lỗi không xác định ({status})"
                             return None, f"Đăng nhập thất bại: {err_msg}"
                     else:
+                        if is_stop_requested(stop_event, server_key):
+                            return None, "Đã dừng theo yêu cầu"
                         if attempt < max_retries - 1:
-                            time.sleep(0.6 + random.uniform(0.1, 0.4))
+                            if _sleep_interruptible(0.6 + random.uniform(0.1, 0.4), stop_event, server_key):
+                                return None, "Đã dừng theo yêu cầu"
                             continue
                         return None, f"Phản hồi không mong muốn (type=0x{res_login.type:04X})"
 
                 except Exception as e:
+                    if is_stop_requested(stop_event, server_key):
+                        return None, "Đã dừng theo yêu cầu"
                     if attempt < max_retries - 1:
-                        time.sleep(0.6 + random.uniform(0.1, 0.4))
+                        if _sleep_interruptible(0.6 + random.uniform(0.1, 0.4), stop_event, server_key):
+                            return None, "Đã dừng theo yêu cầu"
                         continue
                     return None, f"Ngoại lệ khi đăng nhập Master Server: {e}"
                 finally:
@@ -182,12 +243,34 @@ class AuthManager:
             return None, "Vượt quá số lần thử đăng nhập tối đa"
 
     @staticmethod
-    def connect_game_server(game_host: str, game_port: int, ukey: int, session_id: int, max_retries: int = 3, proxy: Optional[str] = None) -> Optional[PVTKConnection]:
+    def connect_game_server(
+        game_host: str,
+        game_port: int,
+        ukey: int,
+        session_id: int,
+        max_retries: int = 3,
+        proxy: Optional[str] = None,
+        stop_event=None,
+        server_key: Optional[str] = None,
+    ) -> Optional[PVTKConnection]:
+        eff_server_key = server_key or f"{str(game_host).strip().lower()}:{int(game_port)}"
         for attempt in range(max_retries):
-            conn = PVTKConnection(game_host, game_port, timeout=10.0, proxy=proxy)
+            if is_stop_requested(stop_event, eff_server_key):
+                return None
+            conn = PVTKConnection(
+                game_host,
+                game_port,
+                timeout=10.0,
+                proxy=proxy,
+                stop_event=stop_event,
+                server_key=eff_server_key,
+            )
             if not conn.connect():
+                if is_stop_requested(stop_event, eff_server_key):
+                    return None
                 if attempt < max_retries - 1:
-                    time.sleep(0.5)
+                    if _sleep_interruptible(0.5, stop_event, eff_server_key):
+                        return None
                     continue
                 return None
 
@@ -202,8 +285,11 @@ class AuthManager:
 
                 if not conn.send_message(msg_handshake):
                     conn.close()
+                    if is_stop_requested(stop_event, eff_server_key):
+                        return None
                     if attempt < max_retries - 1:
-                        time.sleep(0.5)
+                        if _sleep_interruptible(0.5, stop_event, eff_server_key):
+                            return None
                         continue
                     return None
 
@@ -211,6 +297,9 @@ class AuthManager:
                 if res and res.type == proto.CG_LOGIN_PLAYERCHECK:
                     code = res.getByte()
                     if code == 0:
+                        if is_stop_requested(stop_event, eff_server_key):
+                            conn.close()
+                            return None
                         return conn
                     err_text = ""
                     try:
@@ -233,20 +322,48 @@ class AuthManager:
             except Exception:
                 conn.close()
 
+            if is_stop_requested(stop_event, eff_server_key):
+                return None
             if attempt < max_retries - 1:
-                time.sleep(0.5)
+                if _sleep_interruptible(0.5, stop_event, eff_server_key):
+                    return None
 
         return None
 
     @classmethod
-    def reconnect_game_session(cls, game_host: str, game_port: int, master_host: str, master_port: int, username: str, password: str, proxy: Optional[str] = None) -> Tuple[Optional[PVTKConnection], int]:
+    def reconnect_game_session(
+        cls,
+        game_host: str,
+        game_port: int,
+        master_host: str,
+        master_port: int,
+        username: str,
+        password: str,
+        proxy: Optional[str] = None,
+        stop_event=None,
+        server_key: Optional[str] = None,
+    ) -> Tuple[Optional[PVTKConnection], int]:
         """
         Safely re-establishes a fresh Game Server session by requesting a new session token from Master Server.
         Guarantees that reconnect never fails due to expired one-time session_id.
         """
-        login_data, err_reason = cls.master_login(master_host, master_port, username, password, max_retries=3, proxy=proxy)
+        eff_server_key = server_key or f"{str(game_host).strip().lower()}:{int(game_port)}"
+        if is_stop_requested(stop_event, eff_server_key):
+            return None, 0
+        login_data, err_reason = cls.master_login(
+            master_host,
+            master_port,
+            username,
+            password,
+            max_retries=3,
+            proxy=proxy,
+            stop_event=stop_event,
+            server_key=eff_server_key,
+        )
         if not login_data:
-            if "Sai tài khoản/mật khẩu" in err_reason or "bị khóa" in err_reason or "không tồn tại" in err_reason:
+            if not is_stop_requested(stop_event, eff_server_key) and (
+                "Sai tài khoản/mật khẩu" in err_reason or "bị khóa" in err_reason or "không tồn tại" in err_reason
+            ):
                 try:
                     from core.tele_notifier import TeleNotifier
                     TeleNotifier.get_instance().send_error_alert(
@@ -259,9 +376,20 @@ class AuthManager:
                 except Exception:
                     pass
             return None, 0
+        if is_stop_requested(stop_event, eff_server_key):
+            return None, 0
         ukey, session_id, login_setting = login_data
-        time.sleep(0.2)
-        conn = cls.connect_game_server(game_host, game_port, ukey, session_id, proxy=proxy)
+        if _sleep_interruptible(0.2, stop_event, eff_server_key):
+            return None, 0
+        conn = cls.connect_game_server(
+            game_host,
+            game_port,
+            ukey,
+            session_id,
+            proxy=proxy,
+            stop_event=stop_event,
+            server_key=eff_server_key,
+        )
         if conn:
             try:
                 cls.fetch_character_list(conn)

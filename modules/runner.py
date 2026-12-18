@@ -268,7 +268,7 @@ def print_summary_report(total_accounts: int, elapsed_sec: float, all_results: L
     safe_print("=" * 90)
 
 
-def run_all_accounts(accounts: List[Tuple], max_workers: int = None):
+def run_all_accounts(accounts: List[Tuple], max_workers: int = None, stop_event: Optional[threading.Event] = None):
     """
     Spawns concurrent worker threads to process accounts in parallel.
     Each account item can be (username, password) or (username, password, proxy).
@@ -287,7 +287,7 @@ def run_all_accounts(accounts: List[Tuple], max_workers: int = None):
 
     all_results = []
     try:
-        runner = QuizRunner(account_tasks, thread_name="Tài khoản", max_retries=10, max_workers=max_workers)
+        runner = QuizRunner(account_tasks, thread_name="Tài khoản", max_retries=10, max_workers=max_workers, stop_event=stop_event)
         all_results = runner.run_all()
     except KeyboardInterrupt:
         safe_print("\n\033[93m[ĐÃ HỦY]\033[0m Người dùng nhấn Ctrl+C. Đang dừng toàn bộ luồng...")

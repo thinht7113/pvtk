@@ -98,7 +98,7 @@ class BagCleanerRunner(CharacterLoopRunner):
         })
 
 
-def run_all_exp_nv(accounts: List[Tuple], max_workers: int = None) -> Dict[str, Any]:
+def run_all_exp_nv(accounts: List[Tuple], max_workers: int = None, stop_event: Optional[threading.Event] = None) -> Dict[str, Any]:
     total_accs = len(accounts)
     
     print("\n" + "=" * 95)
@@ -113,7 +113,7 @@ def run_all_exp_nv(accounts: List[Tuple], max_workers: int = None) -> Dict[str, 
         for i, acc in enumerate(accounts)
     ]
     
-    runner = BagCleanerRunner(account_tasks, thread_name="Tài khoản", max_workers=max_workers, max_retries=2)
+    runner = BagCleanerRunner(account_tasks, thread_name="Tài khoản", max_workers=max_workers, max_retries=2, stop_event=stop_event)
     all_results = runner.run_all()
     
     results_by_user = {}

@@ -130,7 +130,6 @@ class OnlineRewardRunner(CharacterLoopRunner):
         )
         self.auto_cycle_characters = auto_cycle_characters
         self.slot_choice = slot_choice
-        self.stop_event = stop_event or threading.Event()
         self.char_rewards_claimed_global: Dict[str, Dict[int, int]] = {}
         self.char_status_summary_global: Dict[str, Dict[str, str]] = {}
 
@@ -173,7 +172,7 @@ class OnlineRewardRunner(CharacterLoopRunner):
             return
         if server_key:
             self._server_stop_events.setdefault(server_key, threading.Event())
-        if self.stop_event.is_set() or (server_key and server_key in self._server_stop_events and self._server_stop_events[server_key].is_set()):
+        if self.is_stopped() or (server_key and server_key in self._server_stop_events and self._server_stop_events[server_key].is_set()):
             self._safe_close_conn(conn)
             return
         with self.active_connections_lock:
@@ -592,7 +591,15 @@ class OnlineRewardRunner(CharacterLoopRunner):
             self._safe_close_conn(conn)
             conn = None
             new_conn, new_login = AuthManager.reconnect_game_session(
-                g_host, g_port, m_host, m_port, username, password, proxy=proxy
+                g_host,
+                g_port,
+                m_host,
+                m_port,
+                username,
+                password,
+                proxy=proxy,
+                stop_event=self._get_stop_events_for_server(server_key),
+                server_key=server_key,
             )
             if self.is_server_stopped(g_host, g_port):
                 self._safe_close_conn(new_conn)
@@ -966,6 +973,8 @@ class OnlineRewardRunner(CharacterLoopRunner):
                 self.mark_account_disconnected(username)
                 self._safe_close_conn(active_conn)
                 active_conn = None
+                if self.is_server_stopped(g_host, g_port):
+                    break
                 if reconnect_attempts >= 10:
                     self.log(f"{char_tag} \033[91m[LỖI MẠNG]\033[0m Mất kết nối nhiều lần, chờ 10s rồi thử lại...")
                     if self._wait_for_server_interruptible(10.0, g_host, g_port):
@@ -997,9 +1006,15 @@ class OnlineRewardRunner(CharacterLoopRunner):
                 if self._wait_for_server_interruptible(1.0, g_host, g_port):
                     break
                 new_conn, new_login = AuthManager.reconnect_game_session(
-                    g_host, g_port,
-                    m_host, m_port,
-                    username, password, proxy=proxy
+                    g_host,
+                    g_port,
+                    m_host,
+                    m_port,
+                    username,
+                    password,
+                    proxy=proxy,
+                    stop_event=self._get_stop_events_for_server(server_key),
+                    server_key=server_key,
                 )
                 if self.is_server_stopped(g_host, g_port):
                     self._safe_close_conn(new_conn)
@@ -1255,9 +1270,15 @@ class OnlineRewardRunner(CharacterLoopRunner):
                             new_conn, new_login = None, 0
                         else:
                             new_conn, new_login = AuthManager.reconnect_game_session(
-                                g_host, g_port,
-                                m_host, m_port,
-                                username, password, proxy=proxy
+                                g_host,
+                                g_port,
+                                m_host,
+                                m_port,
+                                username,
+                                password,
+                                proxy=proxy,
+                                stop_event=self._get_stop_events_for_server(server_key),
+                                server_key=server_key,
                             )
                         if self.is_server_stopped(g_host, g_port):
                             self._safe_close_conn(new_conn)

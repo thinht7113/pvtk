@@ -5,6 +5,7 @@ import socket
 from typing import Tuple, Dict, Any, List, Optional, Set
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait as futures_wait, FIRST_COMPLETED
 from core.config import settings
+from core.network import graceful_shutdown_matching, is_stop_requested
 from core.server_maintenance import ServerMaintenanceManager, normalize_server_key
 from modules.auth import AuthManager
 from core.device_faker import DeviceFaker
@@ -124,8 +125,16 @@ class BaseAccountRunner:
             if self.stop_event.wait(timeout=min(0.25, remaining)):
                 return True
 
+    def _get_stop_events_for_server(self, server_key: Optional[str] = None) -> Tuple[threading.Event, ...]:
+        evs = [self.stop_event]
+        if self.user_stop_event is not None:
+            evs.append(self.user_stop_event)
+        if server_key and server_key in self._server_stop_events:
+            evs.append(self._server_stop_events[server_key])
+        return tuple(evs)
+
     def is_stopped(self) -> bool:
-        if self.user_stop_event and self.user_stop_event.is_set():
+        if is_stop_requested(self.user_stop_event):
             if not self.stop_event.is_set():
                 self.stop_event.set()
             return True
@@ -216,6 +225,7 @@ class BaseAccountRunner:
 
             if self.is_stopped():
                 interrupted = True
+                graceful_shutdown_matching(stop_event=self._get_stop_events_for_server())
                 if self.is_user_cancelled():
                     self.log("\n\033[93m[ĐÃ HỦY TIẾN TRÌNH]\033[0m Nhận lệnh dừng khẩn cấp (/huy). Đang đóng các tác vụ dở dang...")
                 else:
@@ -377,11 +387,24 @@ class BaseAccountRunner:
         password = task[3]
         base_proxy = task[4] if len(task) >= 5 else None
 
+        # Extract specific host/port early so stop/maintenance is respected before proxy acquisition
+        g_host, g_port, m_host, m_port, s_name = self._get_task_server_info(task)
+        server_key = normalize_server_key(g_host, g_port)
+        stop_evs = self._get_stop_events_for_server(server_key)
+
+        if self.is_server_stopped(g_host, g_port):
+            return {
+                "username": username,
+                "completed": False,
+                "error": "Dừng bởi người dùng" if self.is_stopped() else "Máy chủ đang bảo trì",
+                "characters_results": [],
+            }
+
         current_proxy = base_proxy
         if self.proxy_rotation and not current_proxy:
             new_p = FreeProxyManager.acquire_proxy()
             if not new_p:
-                if self._wait_interruptible(3.0):
+                if self._wait_for_server_interruptible(3.0, g_host, g_port):
                     return {
                         "username": username,
                         "completed": False,
@@ -393,14 +416,10 @@ class BaseAccountRunner:
                 return {
                     "username": username,
                     "completed": False,
-                    "error": "Đang chờ proxy sống",
+                    "error": "Dừng bởi người dùng" if self.is_server_stopped(g_host, g_port) else "Đang chờ proxy sống",
                     "characters_results": []
                 }
             current_proxy = new_p
-
-        # Extract specific host/port if provided (for multi-server functionality)
-        g_host, g_port, m_host, m_port, s_name = self._get_task_server_info(task)
-        server_key = normalize_server_key(g_host, g_port)
 
         proxy_tag = f" [Proxy: {current_proxy}]" if current_proxy else ""
         thread_tag = f"[{self.thread_name} {idx}/{total} | {s_name} | {username}{proxy_tag}]"
@@ -413,7 +432,7 @@ class BaseAccountRunner:
         }
 
         if self.is_server_stopped(g_host, g_port):
-            account_result["error"] = "Máy chủ đang bảo trì"
+            account_result["error"] = "Dừng bởi người dùng" if self.is_stopped() else "Máy chủ đang bảo trì"
             if self.proxy_rotation and current_proxy:
                 FreeProxyManager.release_proxy(current_proxy)
             return account_result
@@ -426,7 +445,15 @@ class BaseAccountRunner:
             if self.is_server_stopped(g_host, g_port):
                 break
             try:
-                login_data, err_reason = AuthManager.master_login(m_host, m_port, username, password, proxy=current_proxy)
+                login_data, err_reason = AuthManager.master_login(
+                    m_host,
+                    m_port,
+                    username,
+                    password,
+                    proxy=current_proxy,
+                    stop_event=stop_evs,
+                    server_key=server_key,
+                )
                 if login_data:
                     break
             except Exception as e:
@@ -503,8 +530,22 @@ class BaseAccountRunner:
         dev = DeviceFaker.get_device_fingerprint(username)
 
         # 2. Game Server Connection
-        game_conn = AuthManager.connect_game_server(g_host, g_port, ukey, session_id, proxy=current_proxy)
+        game_conn = AuthManager.connect_game_server(
+            g_host,
+            g_port,
+            ukey,
+            session_id,
+            proxy=current_proxy,
+            stop_event=stop_evs,
+            server_key=server_key,
+        )
         if not game_conn:
+            if self.is_server_stopped(g_host, g_port):
+                account_result["error"] = "Máy chủ đang bảo trì" if ServerMaintenanceManager.is_server_in_maintenance(g_host, g_port) else "Dừng bởi người dùng"
+                account_result["last_proxy"] = current_proxy
+                if self.proxy_rotation:
+                    FreeProxyManager.release_proxy(current_proxy)
+                return account_result
             ServerMaintenanceManager.record_connection_failure(
                 g_host, g_port,
                 proxy=current_proxy,
@@ -521,7 +562,8 @@ class BaseAccountRunner:
                 else "Không kết nối được Game Server"
             )
             account_result["last_proxy"] = current_proxy
-            self.log(f"{thread_tag} [LỖI KẾT NỐI] {account_result['error']}")
+            if not self.is_server_stopped(g_host, g_port):
+                self.log(f"{thread_tag} [LỖI KẾT NỐI] {account_result['error']}")
             if self.proxy_rotation:
                 FreeProxyManager.release_proxy(current_proxy)
                 FreeProxyManager.mark_proxy_dead(current_proxy)
@@ -549,7 +591,8 @@ class BaseAccountRunner:
         except Exception as e:
             account_result["error"] = str(e)
             account_result["completed"] = False
-            self.log(f"{thread_tag} [LỖI NGOẠI LỆ] {e}")
+            if not self.is_server_stopped(g_host, g_port):
+                self.log(f"{thread_tag} [LỖI NGOẠI LỆ] {e}")
         finally:
             self._untrack_server_conn(server_key, game_conn)
             if game_conn:
@@ -577,8 +620,9 @@ class CharacterLoopRunner(BaseAccountRunner):
         g_host, g_port, _mh, _mp, _sn = self._get_task_server_info(task)
         characters = AuthManager.fetch_character_list(game_conn)
         if not characters:
-            account_result["error"] = "Chưa có nhân vật hoặc tải lỗi"
-            self.log(f"{thread_tag} [CẢNH BÁO] Không có nhân vật. Có thể do lỗi mạng, sẽ thử lại.")
+            account_result["error"] = "Dừng bởi người dùng" if self.is_server_stopped(g_host, g_port) else "Chưa có nhân vật hoặc tải lỗi"
+            if not self.is_server_stopped(g_host, g_port):
+                self.log(f"{thread_tag} [CẢNH BÁO] Không có nhân vật. Có thể do lỗi mạng, sẽ thử lại.")
             account_result["completed"] = False
             return
 
@@ -611,7 +655,8 @@ class CharacterLoopRunner(BaseAccountRunner):
                     account_result["error"] = "Máy chủ đang bảo trì"
                     account_result["completed"] = False
                     return
-                self.log(f"{char_tag} \033[93m[CHƯA VÀO ĐƯỢC]\033[0m Thêm nhân vật vào lượt chạy vét tiếp theo.")
+                if not self.is_server_stopped(g_host, g_port):
+                    self.log(f"{char_tag} \033[93m[CHƯA VÀO ĐƯỢC]\033[0m Thêm nhân vật vào lượt chạy vét tiếp theo.")
                 failed_chars.append(char)
                 continue
 

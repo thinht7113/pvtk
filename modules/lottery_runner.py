@@ -354,7 +354,7 @@ def save_lottery_results(results: List[Dict[str, Any]]):
         pass
 
 
-def run_all_lottery_accounts(accounts: List[Tuple], max_workers: int = None):
+def run_all_lottery_accounts(accounts: List[Tuple], max_workers: int = None, stop_event: Optional[threading.Event] = None):
     total = len(accounts)
     print("\n" + "=" * 65)
     print(f"BẮT ĐẦU CHẠY SONG SONG {total} TÀI KHOẢN")
@@ -368,7 +368,7 @@ def run_all_lottery_accounts(accounts: List[Tuple], max_workers: int = None):
     ]
 
     try:
-        runner = LotteryRunner(account_tasks, thread_name="Tài khoản", max_retries=10, max_workers=max_workers)
+        runner = LotteryRunner(account_tasks, thread_name="Tài khoản", max_retries=10, max_workers=max_workers, stop_event=stop_event)
         all_results = runner.run_all()
     except KeyboardInterrupt:
         print("\n\033[93m[ĐÃ HỦY]\033[0m Người dùng nhấn Ctrl+C. Đang dừng toàn bộ luồng...")

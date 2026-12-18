@@ -4,7 +4,8 @@ Supports batch teleporting all characters to either 'Thánh Vực' (Map ID 11) o
 """
 
 import time
-from typing import List, Tuple, Dict, Any
+import threading
+from typing import List, Tuple, Dict, Any, Optional
 
 from core.config import settings
 from modules.auth import AuthManager
@@ -67,7 +68,7 @@ class TeleportRunner(CharacterLoopRunner):
                 self.log(f"{char_tag} \033[91m[THẤT BẠI]\033[0m Không thể dịch chuyển.")
 
 
-def run_all_teleport(accounts: List[Tuple], target_map_name: str, target_map_id: int, max_workers: int = None):
+def run_all_teleport(accounts: List[Tuple], target_map_name: str, target_map_id: int, max_workers: int = None, stop_event: Optional[threading.Event] = None):
     total = len(accounts)
     print("\n" + "=" * 80)
     print(f"BẮT ĐẦU DỊCH CHUYỂN TỚI {target_map_name.upper()} CHO {total} TÀI KHOẢN")
@@ -81,7 +82,7 @@ def run_all_teleport(accounts: List[Tuple], target_map_name: str, target_map_id:
     
     results_by_user = {}
     try:
-        runner = TeleportRunner(account_tasks, thread_name="Tài khoản", max_retries=10, max_workers=max_workers)
+        runner = TeleportRunner(account_tasks, thread_name="Tài khoản", max_retries=10, max_workers=max_workers, stop_event=stop_event)
         all_results = runner.run_all()
         for res in all_results:
             if res and "username" in res:
@@ -185,7 +186,7 @@ class EscapeLagRunner(CharacterLoopRunner):
                     "extra": f"Lỗi: {esc_err}"
                 })
 
-def run_mass_escape_lag(accounts: List[Tuple], max_workers: int = None):
+def run_mass_escape_lag(accounts: List[Tuple], max_workers: int = None, stop_event: Optional[threading.Event] = None):
     total = len(accounts)
     print("\n" + "=" * 80)
     print(f"  BẮT ĐẦU THOÁT LAG VÀ LẤY THÔNG TIN MAP HIỆN TẠI ({total} TÀI KHOẢN)")
@@ -199,7 +200,7 @@ def run_mass_escape_lag(accounts: List[Tuple], max_workers: int = None):
     
     results_by_user = {}
     try:
-        runner = EscapeLagRunner(account_tasks, thread_name="Tài khoản", max_retries=10, max_workers=max_workers)
+        runner = EscapeLagRunner(account_tasks, thread_name="Tài khoản", max_retries=10, max_workers=max_workers, stop_event=stop_event)
         all_results = runner.run_all()
         for res in all_results:
             if res and "username" in res:

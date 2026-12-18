@@ -329,6 +329,9 @@ class PVTKMaster247:
         self.online_reward_thread: Optional[threading.Thread] = None
         self.online_reward_stop_event = threading.Event()
         self.is_event_running = False
+        self.current_event_name: str = ""
+        self.current_event_stop_event: Optional[threading.Event] = None
+        self.current_event_thread: Optional[threading.Thread] = None
         self.event_lock = threading.Lock()
         self._server_unreachable = False
         self._stop_lock = threading.Lock()
@@ -355,6 +358,25 @@ class PVTKMaster247:
         from core.server_maintenance import ServerMaintenanceManager
         return ServerMaintenanceManager.get_maintenance_info(self.server_host, self.server_port)
 
+    def stop_active_event(self, timeout: float = 4.0) -> bool:
+        """Signals any active batch event/task (/huy, /stop, maintenance) and shuts down its sockets."""
+        with self.event_lock:
+            ev_stop = self.current_event_stop_event
+            ev_thread = self.current_event_thread
+            running = self.is_event_running
+
+        if ev_stop and not ev_stop.is_set():
+            ev_stop.set()
+        if ev_stop is not None:
+            try:
+                from core.network import graceful_shutdown_matching
+                graceful_shutdown_matching(stop_event=ev_stop)
+            except Exception:
+                pass
+        if ev_thread and ev_thread is not threading.current_thread() and ev_thread.is_alive():
+            ev_thread.join(timeout=timeout)
+        return bool(running or ev_stop is not None)
+
     def _on_server_maintenance(self, server_key: str, reason: str):
         """Dừng toàn bộ luồng thuộc server đang bảo trì và gửi thông báo Telegram."""
         if not self.is_running:
@@ -365,6 +387,10 @@ class PVTKMaster247:
                 f"🛠 [SERVER BẢO TRÌ] {self.server_name} ({server_key}): {reason}. "
                 f"Đang dừng toàn bộ luồng thuộc server này..."
             )
+            try:
+                self.stop_active_event(timeout=3.0)
+            except Exception:
+                pass
             try:
                 self.stop_online_rewards_temporarily(timeout=4.0)
             except Exception:
@@ -536,7 +562,17 @@ class PVTKMaster247:
 
     def start(self):
         self._stopped = False
+        self.is_paused = False
         self.is_running = True
+        try:
+            from core.network import resume_all_game_connections
+            resume_all_game_connections()
+        except Exception:
+            pass
+        try:
+            FreeProxyManager.resume_background_worker()
+        except Exception:
+            pass
         logger.info("=" * 80)
         logger.info("       HỆ THỐNG PVTK 24/7 BOT AUTOMATION CHÍNH THỨC KHỞI ĐỘNG")
         logger.info("=" * 80)
@@ -679,10 +715,18 @@ class PVTKMaster247:
     def stop_online_rewards_temporarily(self, timeout: float = 4.0):
         """Tạm dừng luồng treo online và đóng toàn bộ socket để nhường kết nối hoặc relogin."""
         self.online_reward_stop_event.set()
+        runner_stop = None
         if self.online_reward_runner:
-            self.online_reward_runner.stop_event.set()
+            runner_stop = getattr(self.online_reward_runner, "stop_event", None)
+            if runner_stop:
+                runner_stop.set()
             if hasattr(self.online_reward_runner, "close_all_connections"):
                 self.online_reward_runner.close_all_connections()
+        try:
+            from core.network import graceful_shutdown_matching
+            graceful_shutdown_matching(stop_event=(self.online_reward_stop_event, runner_stop))
+        except Exception:
+            pass
         if self.online_reward_thread and self.online_reward_thread.is_alive():
             self.online_reward_thread.join(timeout=timeout)
         self.online_reward_thread = None
@@ -700,8 +744,8 @@ class PVTKMaster247:
         """Sự kiện Vấn Đáp (Tại chỗ - Mọi cấp độ). Dùng core.event_runner.run_event()."""
         from core.event_runner import run_event
 
-        def batch_fn(accounts, max_w):
-            run_all_accounts(accounts, max_workers=max_w)
+        def batch_fn(accounts, max_w, stop_ev=None):
+            run_all_accounts(accounts, max_workers=max_w, stop_event=stop_ev)
             return None
 
         def report_fn(elapsed, total_accounts, _summary):
@@ -728,8 +772,8 @@ class PVTKMaster247:
         """Sự kiện Rút Thưởng May Mắn (Lv30+). Dùng core.event_runner.run_event()."""
         from core.event_runner import run_event
 
-        def batch_fn(accounts, max_w):
-            run_all_lottery_accounts(accounts, max_workers=max_w)
+        def batch_fn(accounts, max_w, stop_ev=None):
+            run_all_lottery_accounts(accounts, max_workers=max_w, stop_event=stop_ev)
             return None
 
         def report_fn(elapsed, _total, _summary):
@@ -751,9 +795,9 @@ class PVTKMaster247:
 
         min_lv = self.config.get("schedule", {}).get("login_lottery_min_level", 35)
 
-        def batch_fn(accounts, max_w):
+        def batch_fn(accounts, max_w, stop_ev=None):
             from modules.login_lottery_runner import run_all_login_lottery_accounts
-            run_all_login_lottery_accounts(accounts, min_level=min_lv, max_workers=max_w)
+            run_all_login_lottery_accounts(accounts, min_level=min_lv, max_workers=max_w, stop_event=stop_ev)
             return None
 
         def report_fn(elapsed, _total, _summary):
@@ -775,11 +819,11 @@ class PVTKMaster247:
 
         telegram_bot = self.telegram_bot  # capture reference cho closure
 
-        def batch_fn(accounts, max_w):
+        def batch_fn(accounts, max_w, stop_ev=None):
             from modules.bag_cleaner import run_all_exp_nv
             from modules.free_proxy import FreeProxyManager
-            proxy_accounts = FreeProxyManager.assign_proxies_to_accounts(accounts)
-            return run_all_exp_nv(proxy_accounts, max_workers=max_w)
+            proxy_accounts = FreeProxyManager.assign_proxies_to_accounts(accounts, stop_event=stop_ev)
+            return run_all_exp_nv(proxy_accounts, max_workers=max_w, stop_event=stop_ev)
 
         def report_fn(elapsed, _total, summary):
             if telegram_bot and hasattr(telegram_bot, "_format_exp_nv_report"):
@@ -1034,15 +1078,33 @@ class PVTKMaster247:
                 return
 
             # 2. FALLBACK: Nếu chưa bật luồng treo online, chạy batch login như trước
+            if self.is_paused or self.is_server_in_maintenance():
+                return
+            ev_stop = threading.Event()
+            with self.event_lock:
+                if self.is_event_running:
+                    msg = "⚠️ Hiện đang có một sự kiện/tiến trình khác đang chạy. Vui lòng đợi hoàn tất."
+                    if callback:
+                        callback(msg)
+                    elif self.telegram_bot:
+                        self.telegram_bot.send_message(msg)
+                    return
+                self.is_event_running = True
+                self.current_event_name = f"DỊCH CHUYỂN {map_name.upper()}"
+                self.current_event_stop_event = ev_stop
+                self.current_event_thread = threading.current_thread()
+
             try:
                 self.stop_online_rewards_temporarily()
+                if ev_stop.is_set() or self.is_paused:
+                    return
                 from modules.teleport_all import run_all_teleport, run_mass_escape_lag
                 special_users = {a[0].strip().lower() for a in self.special_accounts}
                 teleport_accs = [acc for acc in self.online_reward_accounts if acc[0].strip().lower() not in special_users]
                 max_w = len(teleport_accs) if teleport_accs else 10
 
                 if target == "thoat_lag":
-                    res = run_mass_escape_lag(teleport_accs, max_workers=max_w)
+                    res = run_mass_escape_lag(teleport_accs, max_workers=max_w, stop_event=ev_stop)
                     msg = (
                         "🔄 <b>BÁO CÁO THOÁT LAG TOÀN BỘ TÀI KHOẢN (CÀI ĐẶT / H.THỐNG)</b>\n"
                         "━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1056,7 +1118,7 @@ class PVTKMaster247:
                         "🟢 <i>Đã tiếp tục tiến trình treo online nhận quà!</i>"
                     )
                 elif target == "tan_nguyet":
-                    res = run_all_teleport(teleport_accs, target_map_name="Tân Nguyệt Trấn", target_map_id=37, max_workers=max_w)
+                    res = run_all_teleport(teleport_accs, target_map_name="Tân Nguyệt Trấn", target_map_id=37, max_workers=max_w, stop_event=ev_stop)
                     msg = (
                         "🌙 <b>BÁO CÁO DỊCH CHUYỂN TÂN NGUYỆT TRẤN (YÊU CẦU LV > 15)</b>\n"
                         "━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1071,7 +1133,7 @@ class PVTKMaster247:
                         "🟢 <i>Đã tiếp tục tiến trình treo online nhận quà!</i>"
                     )
                 else:
-                    res = run_all_teleport(teleport_accs, target_map_name="Thánh Vực", target_map_id=11, max_workers=max_w)
+                    res = run_all_teleport(teleport_accs, target_map_name="Thánh Vực", target_map_id=11, max_workers=max_w, stop_event=ev_stop)
                     msg = (
                         "🏛 <b>BÁO CÁO DỊCH CHUYỂN THÁNH VỰC (YÊU CẦU LV ≥ 35)</b>\n"
                         "━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1086,21 +1148,29 @@ class PVTKMaster247:
                         "🟢 <i>Đã tiếp tục tiến trình treo online nhận quà!</i>"
                     )
 
+                if ev_stop.is_set() or self.is_paused:
+                    return
                 logger.info(msg)
                 if callback:
                     callback(msg)
                 elif self.telegram_bot:
                     self.telegram_bot.send_message(msg)
             except Exception as e:
-                err_msg = f"❌ <b>Lỗi dịch chuyển:</b> {html.escape(str(e))}"
-                logger.error(err_msg)
-                if callback:
-                    callback(err_msg)
-                elif self.telegram_bot:
-                    self.telegram_bot.send_message(err_msg)
+                if not ev_stop.is_set() and not self.is_paused:
+                    err_msg = f"❌ <b>Lỗi dịch chuyển:</b> {html.escape(str(e))}"
+                    logger.error(err_msg)
+                    if callback:
+                        callback(err_msg)
+                    elif self.telegram_bot:
+                        self.telegram_bot.send_message(err_msg)
             finally:
                 if not self.is_paused and not self.is_server_in_maintenance():
                     self.start_online_rewards()
+                with self.event_lock:
+                    self.is_event_running = False
+                    self.current_event_name = ""
+                    self.current_event_stop_event = None
+                    self.current_event_thread = None
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1182,19 +1252,26 @@ class PVTKMaster247:
             if callback:
                 callback(msg)
             return
+        ev_stop = threading.Event()
         with self.event_lock:
             if self.is_event_running:
                 msg = "⚠️ Hiện đang có một sự kiện/tiến trình khác đang chạy. Vui lòng đợi hoàn tất."
                 if callback: callback(msg)
                 return
             self.is_event_running = True
+            self.current_event_name = "BÁN VẬT PHẨM VÀO SHOP"
+            self.current_event_stop_event = ev_stop
 
         def _worker():
             try:
                 self.stop_online_rewards_temporarily()
+                if ev_stop.is_set() or self.is_paused:
+                    return
                 from modules.item_deleter import run_all_item_deleter
                 all_accs = self.get_active_accounts()
-                res = run_all_item_deleter(all_accs, keywords=keywords, max_workers=len(all_accs))
+                res = run_all_item_deleter(all_accs, keywords=keywords, max_workers=len(all_accs), stop_event=ev_stop)
+                if ev_stop.is_set() or self.is_paused:
+                    return
                 total_slots = res.get("total_slots", 0) if isinstance(res, dict) else 0
                 total_qty = res.get("total_qty", 0) if isinstance(res, dict) else 0
                 total_silver = res.get("total_silver", 0) if isinstance(res, dict) else 0
@@ -1266,9 +1343,10 @@ class PVTKMaster247:
                     for part in chunks:
                         if callback: callback(part)
             except Exception as e:
-                err_msg = f"❌ <b>Lỗi khi bán vật phẩm:</b> {html.escape(str(e))}"
-                logger.error(err_msg)
-                if callback: callback(err_msg)
+                if not ev_stop.is_set() and not self.is_paused:
+                    err_msg = f"❌ <b>Lỗi khi bán vật phẩm:</b> {html.escape(str(e))}"
+                    logger.error(err_msg)
+                    if callback: callback(err_msg)
             finally:
                 try:
                     if not self.is_paused and not self.is_server_in_maintenance():
@@ -1277,8 +1355,15 @@ class PVTKMaster247:
                     pass
                 with self.event_lock:
                     self.is_event_running = False
+                    self.current_event_name = ""
+                    self.current_event_stop_event = None
+                    self.current_event_thread = None
 
-        threading.Thread(target=_worker, daemon=True, name="Thread-DeleteItems").start()
+        t = threading.Thread(target=_worker, daemon=True, name="Thread-DeleteItems")
+        with self.event_lock:
+            if self.current_event_stop_event is ev_stop:
+                self.current_event_thread = t
+        t.start()
 
     sell_items = delete_items
 
@@ -1488,18 +1573,27 @@ class PVTKMaster247:
         return msg
 
     def pause_automation(self):
-        """Tạm dừng toàn bộ phân hệ game (online, watcher, scheduler) nhưng giữ nguyên Telegram Bot hoạt động để nhận lệnh khởi động lại."""
+        """Tạm dừng toàn bộ phân hệ game (online, watcher, scheduler, event) nhưng giữ nguyên Telegram Bot hoạt động để nhận lệnh khởi động lại."""
         logger.info("⏸ Đang tạm dừng toàn bộ phân hệ game (giữ Telegram Bot ở chế độ chờ)...")
         self.is_paused = True
-        self.stop_online_rewards_temporarily()
-        if self.special_watcher:
-            self.special_watcher.stop()
-        if self.scheduler:
-            self.scheduler.stop()
         try:
             FreeProxyManager.stop_background_worker()
         except Exception:
             pass
+        try:
+            from core.network import pause_all_game_connections
+            pause_all_game_connections()
+        except Exception:
+            pass
+        try:
+            self.stop_active_event(timeout=4.0)
+        except Exception:
+            pass
+        self.stop_online_rewards_temporarily(timeout=4.0)
+        if self.special_watcher:
+            self.special_watcher.stop(timeout=3.0)
+        if self.scheduler:
+            self.scheduler.stop()
         _trim_process_memory()
         logger.info("Đã chuyển sang chế độ chờ thành công.")
 

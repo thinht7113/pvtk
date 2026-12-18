@@ -322,6 +322,11 @@ class ServerMaintenanceManager:
                 f"Đang dừng toàn bộ luồng thuộc server này!",
                 flush=True,
             )
+            try:
+                from core.network import graceful_shutdown_matching
+                graceful_shutdown_matching(server_key=server_key)
+            except Exception:
+                pass
             cls._dispatch_stop_callbacks(server_key, clean_reason)
             return True
         return False

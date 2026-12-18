@@ -17,7 +17,7 @@ import select
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional, List, Set, Tuple
 
-from core.network import _connect_socks5
+from core.network import _connect_socks5, global_pause_event, is_stop_requested
 from core.config import settings
 
 class FreeProxyManager:
@@ -42,10 +42,14 @@ class FreeProxyManager:
     MAX_SAVED_PROXIES = 500
     
     @classmethod
+    def _is_stopped(cls) -> bool:
+        return cls._stop_event.is_set() or global_pause_event.is_set()
+
+    @classmethod
     def start_background_worker(cls):
         """Starts a background thread to refresh proxies only when pool runs low."""
         with cls._lock:
-            if cls._stop_event.is_set():
+            if cls._is_stopped():
                 return
             if cls._background_thread is None or not cls._background_thread.is_alive():
                 cls._background_thread = threading.Thread(
@@ -58,8 +62,13 @@ class FreeProxyManager:
         cls._stop_event.set()
 
     @classmethod
+    def resume_background_worker(cls):
+        if not global_pause_event.is_set():
+            cls._stop_event.clear()
+
+    @classmethod
     def _background_worker_loop(cls):
-        while not cls._stop_event.is_set():
+        while not cls._is_stopped():
             try:
                 with cls._lock:
                     pool_count = len(cls._proxies)
@@ -67,7 +76,7 @@ class FreeProxyManager:
                     cls.fetch_proxies(force=False)
             except Exception:
                 pass
-            if cls._stop_event.wait(timeout=60):
+            if cls._stop_event.wait(timeout=60) or global_pause_event.is_set():
                 break
 
     @classmethod
@@ -156,10 +165,10 @@ class FreeProxyManager:
 
     @classmethod
     def fetch_proxies(cls, force=False):
-        if cls._stop_event.is_set():
+        if cls._is_stopped():
             return
         with cls._lock:
-            if cls._stop_event.is_set():
+            if cls._is_stopped():
                 return
             if not force and len(cls._proxies) >= 20 and time.time() - cls._last_fetch < 600:
                 return
@@ -173,7 +182,7 @@ class FreeProxyManager:
         reservoir = []
         test_candidates = []
         try:
-            if cls._stop_event.is_set():
+            if cls._is_stopped():
                 return
 
             # Phase 1 — Fast Lane: Always check proxies_good.txt first when pool < 20
@@ -197,20 +206,22 @@ class FreeProxyManager:
                 except Exception:
                     file_candidates = []
 
-                if file_candidates:
+                if file_candidates and not cls._is_stopped():
                     random.shuffle(file_candidates)
                     sample_list = file_candidates[:200]
                     valid_from_file = cls._check_candidates_pool(sample_list, target_valid=50)
-                    if valid_from_file:
+                    if valid_from_file and not cls._is_stopped():
                         cls._merge_proxies(valid_from_file)
                     with cls._lock:
                         pool_size = len(cls._proxies)
+                    if cls._is_stopped():
+                        return
                     if pool_size >= 20:
                         print(f"\033[92m[AUTO PROXY]\033[0m Đã nạp siêu tốc {len(valid_from_file)} Proxy hoạt động tốt từ file lưu trữ (Pool: {pool_size})!\n")
                         cls.start_background_worker()
                         return
 
-            if cls._stop_event.is_set():
+            if cls._is_stopped():
                 return
 
             # Phase 2 — Rate-Limited Streaming Web Scrape (VN priority + Reservoir Sampling)
@@ -220,6 +231,8 @@ class FreeProxyManager:
                 existing_set = set(cls._proxies)
             cooldown = cls.EMPTY_POOL_WEB_COOLDOWN if pool_size < 5 else cls.MIN_WEB_FETCH_INTERVAL
             if now - cls._last_web_fetch < cooldown:
+                return
+            if cls._is_stopped():
                 return
             cls._last_web_fetch = now
 
@@ -420,15 +433,17 @@ class FreeProxyManager:
     @classmethod
     def acquire_proxy(cls, exclude_proxy=None):
         """Trả về 1 proxy có ít luồng sử dụng nhất từ pool đã được kiểm tra còn sống."""
-        if cls._stop_event.is_set():
+        if cls._is_stopped():
             return None
         with cls._lock:
             pool_len = len(cls._proxies)
             is_fetching = cls._is_fetching
-        if pool_len <= 3 and not is_fetching and not cls._stop_event.is_set():
+        if pool_len <= 3 and not is_fetching and not cls._is_stopped():
             cls.fetch_proxies()
-            if not cls._stop_event.is_set():
+            if not cls._is_stopped():
                 cls.start_background_worker()
+        if cls._is_stopped():
+            return None
             
         with cls._lock:
             if not cls._proxies:
@@ -479,7 +494,7 @@ class FreeProxyManager:
     @classmethod
     def periodic_refresh(cls):
         """Được gọi bởi health_check mỗi 5 phút - chỉ refresh nếu pool proxy quá ít."""
-        if cls._stop_event.is_set():
+        if cls._is_stopped():
             return
         with cls._lock:
             current_count = len(cls._proxies)
@@ -545,12 +560,16 @@ class FreeProxyManager:
     def build_candidate_proxies(
         cls,
         preferred_proxy: Optional[str] = None,
-        extra_count: int = 2
+        extra_count: int = 2,
+        stop_event=None,
     ) -> Tuple[List[Optional[str]], Set[str]]:
         """
         Tạo danh sách proxy ứng viên để thử kết nối (không chứa None khi use_proxy=True).
         Trả về (proxies_to_try, acquired_proxies) để caller giải phóng qua release_proxy().
         """
+        if cls._is_stopped() or is_stop_requested(stop_event):
+            return [], set()
+
         clean_pref = str(preferred_proxy).strip() if preferred_proxy is not None else ""
         if not clean_pref or clean_pref.lower() == "none":
             clean_pref = ""
@@ -564,6 +583,8 @@ class FreeProxyManager:
             proxies_to_try.append(clean_pref)
 
         for _ in range(max(0, int(extra_count))):
+            if cls._is_stopped() or is_stop_requested(stop_event):
+                break
             exclude = proxies_to_try[-1] if proxies_to_try else None
             p_cand = cls.acquire_proxy(exclude_proxy=exclude)
             if p_cand and p_cand not in proxies_to_try:
@@ -578,7 +599,7 @@ class FreeProxyManager:
         return cls.acquire_proxy(exclude_proxy)
 
     @classmethod
-    def assign_proxies_to_accounts(cls, accounts):
+    def assign_proxies_to_accounts(cls, accounts, stop_event=None):
         """
         Duyệt qua list accounts (username, password, [proxy]),
         nếu account chưa có proxy hoặc proxy đã chết thì lấy 1 proxy sống từ pool gắn vào.
@@ -586,19 +607,21 @@ class FreeProxyManager:
         Đồng thời ghi lại file accounts_file nếu có thay đổi để duy trì proxy sống.
         """
         import os
+        if global_pause_event.is_set() or is_stop_requested(stop_event):
+            return accounts
         cls._stop_event.clear()
         cls.fetch_proxies()
         cls.start_background_worker()
         with cls._lock:
             has_proxies = bool(cls._proxies)
-        if not has_proxies or cls._stop_event.is_set():
+        if not has_proxies or cls._is_stopped() or is_stop_requested(stop_event):
             return accounts
 
         # Kiểm tra song song tình trạng proxy của toàn bộ tài khoản
         dead_indices = set()
         dead_lock = threading.Lock()
         def _check_acc_proxy(item):
-            if cls._stop_event.is_set():
+            if cls._is_stopped() or is_stop_requested(stop_event):
                 return
             idx, acc = item
             p = acc[2] if len(acc) >= 3 else None
@@ -612,7 +635,7 @@ class FreeProxyManager:
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 
-        if cls._stop_event.is_set():
+        if cls._is_stopped() or is_stop_requested(stop_event):
             return accounts
 
         new_accounts = []

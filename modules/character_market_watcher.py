@@ -88,7 +88,8 @@ from datetime import datetime, timezone, timedelta
 
 from core.config import settings
 from core.message import Message
-from core.network import PVTKConnection
+from core.network import PVTKConnection, graceful_shutdown_matching, is_stop_requested
+from core.server_maintenance import normalize_server_key
 import core.protocol as proto
 from modules.auth import AuthManager, CharacterInfo
 from modules.exp_ticket_sender import Item
@@ -416,6 +417,7 @@ class WatcherWorker:
         self.char_info: Optional[CharacterInfo] = None
         self.is_connected = False
         self.is_running = False
+        self.stop_event = threading.Event()
         self.last_heartbeat = 0.0
 
         self.packet_queue: List[Message] = []
@@ -755,6 +757,8 @@ class WatcherWorker:
 
     def _rotate_proxy(self):
         """Tự động đổi sang proxy mới khi gặp lỗi mạng."""
+        if not self._is_worker_active():
+            return
         if getattr(self, "use_direct_ip", False):
             # Chỉ giữ nguyên không proxy khi cấu hình use_proxy=False
             return
@@ -807,6 +811,8 @@ class WatcherWorker:
     def _is_worker_active(self) -> bool:
         return bool(
             self.is_running
+            and not self.stop_event.is_set()
+            and not is_stop_requested(self.stop_event, getattr(self.manager, "server_key", None))
             and self.manager.is_running
             and not self.manager.is_server_in_maintenance()
         )
@@ -841,11 +847,17 @@ class WatcherWorker:
 
         if use_proxy and not self.proxy:
             self._rotate_proxy()
+            if not self._is_worker_active():
+                return False
             if not self.proxy:
                 self.consecutive_failures += 1
                 print(f"[{time.strftime('%H:%M:%S')}] \033[93m[ACC {self.idx}: {self.user}]\033[0m ⏳ Đang chờ proxy sống từ pool (không dùng IP chính)...", flush=True)
                 return False
 
+        if not self._is_worker_active():
+            return False
+
+        server_key = getattr(self.manager, "server_key", None) or normalize_server_key(g_host, g_port)
         proxy_desc = f"Proxy: {self.proxy}" if self.proxy else ("IP Chính (Trực tiếp)" if getattr(self, "use_direct_ip", False) else "Đang chờ Proxy")
         print(f"\033[96m[ACC {self.idx}: {self.user}]\033[0m Đang kết nối ({proxy_desc})...", flush=True)
 
@@ -854,9 +866,14 @@ class WatcherWorker:
             m_port,
             self.user,
             self.pwd,
-            proxy=self.proxy
+            proxy=self.proxy,
+            stop_event=self.stop_event,
+            server_key=server_key,
         )
         if not res:
+            if not self._is_worker_active():
+                self.is_running = False
+                return False
             self.consecutive_failures += 1
             err_str = str(err or "")
             is_maint = ServerMaintenanceManager.record_connection_failure(
@@ -888,8 +905,11 @@ class WatcherWorker:
                     )
                 except Exception:
                     pass
-            if not is_fatal_cred:
+            if not is_fatal_cred and self._is_worker_active():
                 self._rotate_proxy()
+            return False
+
+        if not self._is_worker_active():
             return False
 
         ukey, session_id, login_setting = res
@@ -899,9 +919,14 @@ class WatcherWorker:
             g_port,
             ukey,
             session_id,
-            proxy=self.proxy
+            proxy=self.proxy,
+            stop_event=self.stop_event,
+            server_key=server_key,
         )
         if not conn:
+            if not self._is_worker_active():
+                self.is_running = False
+                return False
             self.consecutive_failures += 1
             is_maint = ServerMaintenanceManager.record_connection_failure(
                 g_host, g_port,
@@ -930,7 +955,8 @@ class WatcherWorker:
                     )
                 except Exception:
                     pass
-            self._rotate_proxy()
+            if self._is_worker_active():
+                self._rotate_proxy()
             return False
 
         ServerMaintenanceManager.record_connection_success(g_host, g_port)
@@ -939,8 +965,9 @@ class WatcherWorker:
             chars = AuthManager.fetch_character_list(conn)
         except Exception:
             conn.close()
-            self.consecutive_failures += 1
-            self._rotate_proxy()
+            if self._is_worker_active():
+                self.consecutive_failures += 1
+                self._rotate_proxy()
             return False
         if not chars:
             self.consecutive_failures += 1
@@ -1641,6 +1668,7 @@ class MultiAccountMarketWatcher:
         self.master_host = str(master_host or settings.master_host).strip()
         self.master_port = int(master_port if master_port is not None else settings.master_port)
         self.server_name = str(server_name or settings.game_server_name).strip()
+        self.server_key = normalize_server_key(self.game_host, self.game_port)
         self._maint_token: Optional[int] = None
         self._cached_mkt_cfg: Optional[Dict[str, Any]] = None
         self._cached_cfg_mtime: float = 0.0
@@ -2379,6 +2407,7 @@ class MultiAccountMarketWatcher:
         print("\n\033[93m[KẾT NỐI]\033[0m Đang khởi chạy đồng thời các luồng đăng nhập vào game...")
 
         for worker in self.workers:
+            worker.stop_event.clear()
             worker.is_running = True
             t = threading.Thread(target=worker.run_worker_loop, daemon=True)
             worker.thread = t
@@ -2425,8 +2454,11 @@ class MultiAccountMarketWatcher:
         self.clear_in_place_line()
 
         from modules.free_proxy import FreeProxyManager
+        worker_stops = []
         for w in self.workers:
             w.is_running = False
+            w.stop_event.set()
+            worker_stops.append(w.stop_event)
             if w.conn:
                 try:
                     w.conn.close()
@@ -2437,6 +2469,7 @@ class MultiAccountMarketWatcher:
                     FreeProxyManager.release_proxy(w.proxy)
                 except Exception:
                     pass
+        graceful_shutdown_matching(stop_event=worker_stops)
         curr_t = threading.current_thread()
         for w in self.workers:
             wt = getattr(w, "thread", None)
