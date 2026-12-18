@@ -509,7 +509,7 @@ class PVTKMaster247:
         use_proxy = bool(self.config.get("use_proxy", True))
         if use_proxy:
             if raw_special:
-                logger.info("Đang cấu hình Proxy cho các Acc Đặc Biệt (SGD / Nhân Vật / Lì Xì)...")
+                logger.info("Đang cấu hình Proxy cho các Acc Đặc Biệt (SGD / Nhân Vật)...")
                 special_path = special_file if os.path.isabs(special_file) else os.path.join(BASE_DIR, special_file)
                 if os.path.exists(special_path):
                     FreeProxyManager.set_accounts_file(special_path)

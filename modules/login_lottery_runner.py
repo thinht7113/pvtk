@@ -31,6 +31,7 @@ if sys.platform == "win32":
 from core.config import settings
 from core.message import Message
 from core.network import PVTKConnection
+from core.server_maintenance import ServerMaintenanceManager, normalize_server_key
 import core.protocol as proto
 from modules.auth import AuthManager, CharacterInfo
 from modules.base_runner import BaseAccountRunner
@@ -392,10 +393,8 @@ class LoginLotteryRunner(BaseAccountRunner):
         password = task[3]
         proxy = task[4] if len(task) >= 5 else None
 
-        g_host = task[5] if len(task) >= 10 else settings.game_host
-        g_port = task[6] if len(task) >= 10 else settings.game_port
-        m_host = task[7] if len(task) >= 10 else settings.master_host
-        m_port = task[8] if len(task) >= 10 else settings.master_port
+        g_host, g_port, m_host, m_port, s_name = self._get_task_server_info(task)
+        server_key = normalize_server_key(g_host, g_port)
 
         characters = AuthManager.fetch_character_list(game_conn)
         if not characters:
@@ -416,7 +415,8 @@ class LoginLotteryRunner(BaseAccountRunner):
 
         try:
             for char_idx, char in enumerate(eligible_chars):
-                if self.stop_event.is_set():
+                if self.is_server_stopped(g_host, g_port):
+                    account_result["error"] = "Máy chủ đang bảo trì"
                     account_result["completed"] = False
                     return
 
@@ -438,31 +438,71 @@ class LoginLotteryRunner(BaseAccountRunner):
                         enter_ok = False
 
                 if not enter_ok:
+                    enter_err = getattr(active_conn, "last_enter_error", "") if active_conn else ""
+                    if enter_err and ServerMaintenanceManager.report_explicit_maintenance(
+                        g_host, g_port, reason=enter_err, master_host=m_host, master_port=m_port, server_name=s_name
+                    ):
+                        account_result["error"] = "Máy chủ đang bảo trì"
+                        account_result["completed"] = False
+                        return
+
                     # Reconnect clean game session for this character
                     try:
                         if active_conn:
+                            self._untrack_server_conn(server_key, active_conn)
                             try: active_conn.close()
                             except Exception: pass
                             active_conn = None
                         new_conn, new_ls = AuthManager.reconnect_game_session(
                             g_host, g_port, m_host, m_port, username, password, proxy=proxy
                         )
+                        if self.is_server_stopped(g_host, g_port):
+                            if new_conn:
+                                try: new_conn.close()
+                                except Exception: pass
+                            account_result["error"] = "Máy chủ đang bảo trì"
+                            account_result["completed"] = False
+                            return
                         if new_conn:
+                            ServerMaintenanceManager.record_connection_success(g_host, g_port)
                             active_conn = new_conn
+                            self._track_server_conn(server_key, active_conn)
                             active_login_setting = new_ls
                             enter_ok = AuthManager.enter_character(
                                 active_conn, char.id, active_login_setting, device_id=dev.get("android_id", ""), char_info=char
                             )
-                            if not enter_ok and active_conn:
+                            if not enter_ok:
+                                recon_err = getattr(active_conn, "last_enter_error", "")
+                                if recon_err:
+                                    ServerMaintenanceManager.report_explicit_maintenance(
+                                        g_host, g_port, reason=recon_err, master_host=m_host, master_port=m_port, server_name=s_name
+                                    )
+                                self._untrack_server_conn(server_key, active_conn)
                                 try: active_conn.close()
                                 except Exception: pass
                                 active_conn = None
+                        else:
+                            ServerMaintenanceManager.record_connection_failure(
+                                g_host, g_port,
+                                proxy=proxy,
+                                master_host=m_host,
+                                master_port=m_port,
+                                server_name=s_name,
+                                master_ok=False,
+                                use_proxy=self.proxy_rotation,
+                            )
                     except Exception as e_recon:
                         self.log(f"{char_tag} [LỖI KẾT NỐI LẠI] {e_recon}")
                         if active_conn:
+                            self._untrack_server_conn(server_key, active_conn)
                             try: active_conn.close()
                             except Exception: pass
                             active_conn = None
+
+                if self.is_server_stopped(g_host, g_port):
+                    account_result["error"] = "Máy chủ đang bảo trì"
+                    account_result["completed"] = False
+                    return
 
                 if not enter_ok:
                     self.log(f"{char_tag} \033[93m[KHÔNG VÀO ĐƯỢC NV]\033[0m Sẽ thử lại trong lượt chạy sau.")
@@ -541,6 +581,7 @@ class LoginLotteryRunner(BaseAccountRunner):
 
         finally:
             if active_conn and active_conn is not game_conn:
+                self._untrack_server_conn(server_key, active_conn)
                 try:
                     active_conn.close()
                 except Exception:

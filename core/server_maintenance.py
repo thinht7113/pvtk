@@ -780,25 +780,25 @@ class ServerMaintenanceManager:
         if game_ok_cnt >= 1:
             return True, False, f"Máy chủ {g_host}:{g_port} đang mở (kết nối qua Proxy thành công)"
 
-        confirmed_live = [r for r in results if r.get("proxy_confirmed_live")]
-        if len(confirmed_live) >= cls.MIN_CONFIRMED_LIVE_PROXIES:
-            master_up_cnt = sum(1 for r in confirmed_live if r.get("master_ok"))
-            refused_cnt = sum(1 for r in confirmed_live if r.get("game_refused"))
-            if master_up_cnt > 0:
+        confirmed_pvtk = [r for r in results if r.get("master_ok") or r.get("game_refused")]
+        master_up_cnt = sum(1 for r in results if r.get("master_ok"))
+        refused_cnt = sum(1 for r in results if r.get("game_refused"))
+        if master_up_cnt >= 2 or refused_cnt >= 2 or len(confirmed_pvtk) >= 2:
+            if master_up_cnt >= 2:
                 reason = (
-                    f"Game Server {g_host}:{g_port} không phản hồi dù {len(confirmed_live)} Proxy sống "
-                    f"({master_up_cnt} kết nối được Master)"
+                    f"Game Server {g_host}:{g_port} không phản hồi dù {master_up_cnt} Proxy "
+                    f"kết nối được Master ({m_host}:{m_port})"
                 )
             elif refused_cnt >= 2:
                 reason = f"Game Server {g_host}:{g_port} từ chối kết nối qua {refused_cnt} Proxy (đóng cổng/bảo trì)"
             else:
                 reason = (
-                    f"Không thể kết nối tới {g_host}:{g_port} dù đã kiểm tra qua {len(confirmed_live)} Proxy đang sống"
+                    f"Game Server {g_host}:{g_port} không mở dù {len(confirmed_pvtk)} Proxy xác thực được máy chủ PVTK"
                 )
             return False, True, reason
 
         return (
             None,
             False,
-            f"Chỉ có {len(confirmed_live)}/{len(results)} Proxy mẫu còn sống - chưa đủ kết luận server bảo trì",
+            f"Chỉ có {len(confirmed_pvtk)}/{len(results)} Proxy thông cổng PVTK - chưa đủ kết luận server bảo trì",
         )

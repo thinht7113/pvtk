@@ -537,6 +537,148 @@ class OnlineRewardRunner(CharacterLoopRunner):
         except Exception as e:
             self.log(f"{char_tag} [LỖI VẤN ĐÁP TRỰC TIẾP] {e}")
 
+    def _switch_character_or_reconnect(
+        self,
+        conn: Optional[PVTKConnection],
+        target_char: CharacterInfo,
+        lsetting: int,
+        dev: Dict[str, str],
+        username: str,
+        password: str,
+        proxy: Optional[str],
+        server_info: Optional[Tuple[str, int, str, int, str]] = None,
+    ) -> Tuple[Optional[PVTKConnection], int, bool]:
+        """Switches to `target_char`, reconnecting on the target server if needed."""
+        if server_info:
+            g_host, g_port, m_host, m_port, s_name = server_info
+        else:
+            g_host, g_port, m_host, m_port, s_name = (
+                settings.game_host,
+                int(settings.game_port),
+                settings.master_host,
+                int(settings.master_port),
+                settings.game_server_name,
+            )
+        server_key = normalize_server_key(g_host, g_port)
+
+        if self.is_server_stopped(g_host, g_port):
+            return conn, lsetting, False
+
+        if conn and conn.is_connected:
+            try:
+                AuthManager.leave_character(conn)
+            except Exception:
+                pass
+            if self._wait_for_server_interruptible(0.5, g_host, g_port):
+                return conn, lsetting, False
+
+        enter_ok = False
+        if conn and conn.is_connected:
+            try:
+                enter_ok = AuthManager.enter_character(
+                    conn, target_char.id, lsetting, device_id=dev["android_id"], char_info=target_char
+                )
+            except Exception:
+                enter_ok = False
+            if not enter_ok:
+                err_msg = getattr(conn, "last_enter_error", "")
+                if err_msg and ServerMaintenanceManager.report_explicit_maintenance(
+                    g_host, g_port, reason=err_msg, master_host=m_host, master_port=m_port, server_name=s_name
+                ):
+                    self._safe_close_conn(conn)
+                    return None, lsetting, False
+
+        if not enter_ok and not self.is_server_stopped(g_host, g_port):
+            self._safe_close_conn(conn)
+            conn = None
+            new_conn, new_login = AuthManager.reconnect_game_session(
+                g_host, g_port, m_host, m_port, username, password, proxy=proxy
+            )
+            if self.is_server_stopped(g_host, g_port):
+                self._safe_close_conn(new_conn)
+                return None, lsetting, False
+            if new_conn:
+                ServerMaintenanceManager.record_connection_success(g_host, g_port)
+                conn = new_conn
+                self.register_connection(username, conn, server_key=server_key)
+                lsetting = new_login
+                try:
+                    enter_ok = AuthManager.enter_character(
+                        conn, target_char.id, lsetting, device_id=dev["android_id"], char_info=target_char
+                    )
+                except Exception:
+                    enter_ok = False
+                if not enter_ok:
+                    recon_err = getattr(conn, "last_enter_error", "")
+                    if recon_err:
+                        ServerMaintenanceManager.report_explicit_maintenance(
+                            g_host, g_port, reason=recon_err, master_host=m_host, master_port=m_port, server_name=s_name
+                        )
+            else:
+                ServerMaintenanceManager.record_connection_failure(
+                    g_host, g_port,
+                    proxy=proxy,
+                    master_host=m_host,
+                    master_port=m_port,
+                    server_name=s_name,
+                    master_ok=False,
+                    use_proxy=self.proxy_rotation,
+                )
+
+        return conn, lsetting, enter_ok
+
+    def _select_next_afk_character(
+        self,
+        conn: Optional[PVTKConnection],
+        curr: CharacterInfo,
+        all_chars: List[CharacterInfo],
+        lsetting: int,
+        dev: Dict[str, str],
+        username: str,
+        password: str,
+        proxy: Optional[str],
+        thread_tag: str,
+        server_info: Optional[Tuple[str, int, str, int, str]] = None,
+    ) -> Tuple[Optional[PVTKConnection], CharacterInfo, int]:
+        """Keeps `curr` if online rewards remain, otherwise switches to the next eligible character."""
+        g_host = server_info[0] if server_info else settings.game_host
+        g_port = int(server_info[1]) if server_info else int(settings.game_port)
+
+        if self.is_server_stopped(g_host, g_port) or not conn:
+            return conn, curr, lsetting
+
+        self.log(f"{thread_tag} 🔍 [KIỂM TRA MỐC TREO QUÀ] Kiểm tra mốc quà online nhân vật '{curr.name}'...")
+        _st, _items, _countdown_sec, all_done = self.claim_reward(
+            conn, curr, username, proxy, f"{thread_tag} [{curr.name}]"
+        )
+        if not all_done:
+            self.log(f"{thread_tag} 🟢 [GIỮ TREO NHÂN VẬT] '{curr.name}' còn mốc quà online! Tiếp tục giữ treo.")
+            return conn, curr, lsetting
+
+        self.log(f"{thread_tag} ℹ️ Nhân vật '{curr.name}' đã nhận hết quà online. Đang tìm nhân vật khác còn quà...")
+        for char in all_chars:
+            if char.id == curr.id or self.is_server_stopped(g_host, g_port):
+                continue
+
+            self.log(f"{thread_tag} 🔄 [ĐỔI NV TREO QUÀ] Kiểm tra nhân vật '{char.name}' (Lv.{char.level})...")
+            conn, lsetting, enter_ok = self._switch_character_or_reconnect(
+                conn, char, lsetting, dev, username, password, proxy, server_info=server_info
+            )
+            if not enter_ok:
+                continue
+
+            curr = char
+            _st_c, _it_c, _cd_c, all_done_c = self.claim_reward(
+                conn, curr, username, proxy, f"{thread_tag} [{curr.name}]"
+            )
+            if not all_done_c:
+                self.log(f"{thread_tag} 🟢 [CHỌN ĐƯỢC NV TREO QUÀ] Nhân vật '{curr.name}' còn mốc quà online! Bắt đầu treo.")
+                return conn, curr, lsetting
+            self.log(f"{thread_tag} ℹ️ Nhân vật '{curr.name}' cũng đã nhận hết quà.")
+
+        self.log(f"{thread_tag} 🎉 [TẤT CẢ NV ĐÃ HẾT QUÀ] Tất cả nhân vật trên acc {username} đều đã nhận đủ quà hôm nay!")
+        return conn, curr, lsetting
+
     def execute_account_lottery_rotation(
         self,
         active_conn: PVTKConnection,
@@ -547,21 +689,24 @@ class OnlineRewardRunner(CharacterLoopRunner):
         username: str,
         password: str,
         proxy: Optional[str],
-        thread_tag: str
-    ) -> Tuple[PVTKConnection, CharacterInfo, int]:
+        thread_tag: str,
+        server_info: Optional[Tuple[str, int, str, int, str]] = None,
+    ) -> Tuple[Optional[PVTKConnection], CharacterInfo, int]:
         """
         Luân phiên toàn bộ 3 nhân vật trong 1 tài khoản để dịch chuyển đến Quảng Trường Tân Nguyệt rút may mắn.
         Sau khi xong: kiểm tra nhân vật cuối cùng xem còn mốc quà online không,
         nếu không thì đổi sang nhân vật khác còn mốc quà để treo tiếp.
         """
+        g_host = server_info[0] if server_info else settings.game_host
+        g_port = int(server_info[1]) if server_info else int(settings.game_port)
         curr = current_char
-        conn = active_conn
+        conn: Optional[PVTKConnection] = active_conn
         lsetting = login_setting
 
         self.log(f"{thread_tag} 🎲 [RÚT THƯỞNG LUÂN PHIÊN] Bắt đầu duyệt toàn bộ {len(all_chars)} nhân vật trên tài khoản...")
 
         for char in all_chars:
-            if self.stop_event.is_set():
+            if self.is_server_stopped(g_host, g_port):
                 break
 
             char_tag = f"{thread_tag} [{char.name}]"
@@ -578,101 +723,21 @@ class OnlineRewardRunner(CharacterLoopRunner):
 
             if curr.id != char.id:
                 self.log(f"{thread_tag} 🔄 [ĐỔI NV RÚT THƯỞNG] Chuyển từ '{curr.name}' sang '{char.name}' (Lv.{char.level})...")
-                try:
-                    AuthManager.leave_character(conn)
-                except Exception:
-                    pass
-                time.sleep(0.5)
-
-                enter_ok = False
-                try:
-                    enter_ok = AuthManager.enter_character(conn, char.id, lsetting, device_id=dev["android_id"], char_info=char)
-                except Exception:
-                    enter_ok = False
-
-                if not enter_ok:
-                    self._safe_close_conn(conn)
-                    conn = None
-                    new_conn, new_login = AuthManager.reconnect_game_session(
-                        settings.game_host, settings.game_port,
-                        settings.master_host, settings.master_port,
-                        username, password, proxy=proxy
-                    )
-                    if new_conn:
-                        conn = new_conn
-                        self.register_connection(username, conn)
-                        lsetting = new_login
-                        try:
-                            enter_ok = AuthManager.enter_character(conn, char.id, lsetting, device_id=dev["android_id"], char_info=char)
-                        except Exception:
-                            enter_ok = False
-
+                conn, lsetting, enter_ok = self._switch_character_or_reconnect(
+                    conn, char, lsetting, dev, username, password, proxy, server_info=server_info
+                )
                 if not enter_ok:
                     self.log(f"{char_tag} \033[91m[LỖI ĐỔI NV]\033[0m Không vào được nhân vật {char.name}.")
                     continue
-
                 curr = char
 
             self.execute_in_session_lottery(conn, curr, username, f"{thread_tag} [{curr.name}]")
-            time.sleep(0.5)
+            if self._wait_for_server_interruptible(0.5, g_host, g_port):
+                break
 
-        # Kiểm tra mốc quà online của nhân vật hiện tại
-        self.log(f"{thread_tag} 🔍 [KIỂM TRA MỐC TREO QUÀ] Kiểm tra mốc quà online nhân vật '{curr.name}'...")
-        st, items, countdown_sec, all_done = self.claim_reward(conn, curr, username, proxy, f"{thread_tag} [{curr.name}]")
-
-        if not all_done:
-            self.log(f"{thread_tag} 🟢 [GIỮ TREO NHÂN VẬT] '{curr.name}' còn mốc quà online! Tiếp tục giữ treo.")
-            return conn, curr, lsetting
-
-        # Nếu nhân vật hiện tại đã hết quà -> tìm nhân vật khác còn mốc quà để đổi sang treo
-        self.log(f"{thread_tag} ℹ️ Nhân vật '{curr.name}' đã nhận hết quà online. Đang tìm nhân vật khác còn quà...")
-        for char in all_chars:
-            if char.id == curr.id:
-                continue
-
-            self.log(f"{thread_tag} 🔄 [ĐỔI NV TREO QUÀ] Kiểm tra nhân vật '{char.name}' (Lv.{char.level})...")
-            try:
-                AuthManager.leave_character(conn)
-            except Exception:
-                pass
-            time.sleep(0.5)
-
-            enter_ok = False
-            try:
-                enter_ok = AuthManager.enter_character(conn, char.id, lsetting, device_id=dev["android_id"], char_info=char)
-            except Exception:
-                enter_ok = False
-
-            if not enter_ok:
-                self._safe_close_conn(conn)
-                conn = None
-                new_conn, new_login = AuthManager.reconnect_game_session(
-                    settings.game_host, settings.game_port,
-                    settings.master_host, settings.master_port,
-                    username, password, proxy=proxy
-                )
-                if new_conn:
-                    conn = new_conn
-                    self.register_connection(username, conn)
-                    lsetting = new_login
-                    try:
-                        enter_ok = AuthManager.enter_character(conn, char.id, lsetting, device_id=dev["android_id"], char_info=char)
-                    except Exception:
-                        enter_ok = False
-
-            if not enter_ok:
-                continue
-
-            curr = char
-            st_c, it_c, cd_c, all_done_c = self.claim_reward(conn, curr, username, proxy, f"{thread_tag} [{curr.name}]")
-            if not all_done_c:
-                self.log(f"{thread_tag} 🟢 [CHỌN ĐƯỢC NV TREO QUÀ] Nhân vật '{curr.name}' còn mốc quà online! Bắt đầu treo.")
-                return conn, curr, lsetting
-            else:
-                self.log(f"{thread_tag} ℹ️ Nhân vật '{curr.name}' cũng đã nhận hết quà.")
-
-        self.log(f"{thread_tag} 🎉 [TẤT CẢ NV ĐÃ HẾT QUÀ] Tất cả nhân vật trên acc {username} đều đã nhận đủ quà hôm nay!")
-        return conn, curr, lsetting
+        return self._select_next_afk_character(
+            conn, curr, all_chars, lsetting, dev, username, password, proxy, thread_tag, server_info=server_info
+        )
 
     def execute_account_quiz_rotation(
         self,
@@ -684,20 +749,23 @@ class OnlineRewardRunner(CharacterLoopRunner):
         username: str,
         password: str,
         proxy: Optional[str],
-        thread_tag: str
-    ) -> Tuple[PVTKConnection, CharacterInfo, int]:
+        thread_tag: str,
+        server_info: Optional[Tuple[str, int, str, int, str]] = None,
+    ) -> Tuple[Optional[PVTKConnection], CharacterInfo, int]:
         """
         Luân phiên toàn bộ 3 nhân vật trong 1 tài khoản để trả lời 20 câu hỏi Vấn Đáp trực tiếp tại chỗ (không dịch chuyển map).
         Sau khi xong: kiểm tra và chọn nhân vật còn mốc quà online để tiếp tục treo.
         """
+        g_host = server_info[0] if server_info else settings.game_host
+        g_port = int(server_info[1]) if server_info else int(settings.game_port)
         curr = current_char
-        conn = active_conn
+        conn: Optional[PVTKConnection] = active_conn
         lsetting = login_setting
 
         self.log(f"{thread_tag} 🎓 [VẤN ĐÁP LUÂN PHIÊN] Bắt đầu duyệt toàn bộ {len(all_chars)} nhân vật trên tài khoản...")
 
         for char in all_chars:
-            if self.stop_event.is_set():
+            if self.is_server_stopped(g_host, g_port):
                 break
 
             char_tag = f"{thread_tag} [{char.name}]"
@@ -708,95 +776,21 @@ class OnlineRewardRunner(CharacterLoopRunner):
 
             if curr.id != char.id:
                 self.log(f"{thread_tag} 🔄 [ĐỔI NV VẤN ĐÁP] Chuyển từ '{curr.name}' sang '{char.name}' (Lv.{char.level})...")
-                try:
-                    AuthManager.leave_character(conn)
-                except Exception:
-                    pass
-                time.sleep(0.5)
-
-                enter_ok = False
-                try:
-                    enter_ok = AuthManager.enter_character(conn, char.id, lsetting, device_id=dev["android_id"], char_info=char)
-                except Exception:
-                    enter_ok = False
-
-                if not enter_ok:
-                    self._safe_close_conn(conn)
-                    conn = None
-                    new_conn, new_login = AuthManager.reconnect_game_session(
-                        settings.game_host, settings.game_port,
-                        settings.master_host, settings.master_port,
-                        username, password, proxy=proxy
-                    )
-                    if new_conn:
-                        conn = new_conn
-                        self.register_connection(username, conn)
-                        lsetting = new_login
-                        try:
-                            enter_ok = AuthManager.enter_character(conn, char.id, lsetting, device_id=dev["android_id"], char_info=char)
-                        except Exception:
-                            enter_ok = False
-
+                conn, lsetting, enter_ok = self._switch_character_or_reconnect(
+                    conn, char, lsetting, dev, username, password, proxy, server_info=server_info
+                )
                 if not enter_ok:
                     self.log(f"{char_tag} \033[91m[LỖI ĐỔI NV]\033[0m Không vào được nhân vật {char.name}.")
                     continue
-
                 curr = char
 
             self.execute_in_session_quiz(conn, curr, username, f"{thread_tag} [{curr.name}]")
-            time.sleep(0.5)
+            if self._wait_for_server_interruptible(0.5, g_host, g_port):
+                break
 
-        # Sau khi vấn đáp xong, kiểm tra nhân vật treo quà
-        self.log(f"{thread_tag} 🔍 [KIỂM TRA MỐC TREO QUÀ] Kiểm tra mốc quà online nhân vật '{curr.name}'...")
-        st, items, countdown_sec, all_done = self.claim_reward(conn, curr, username, proxy, f"{thread_tag} [{curr.name}]")
-
-        if not all_done:
-            self.log(f"{thread_tag} 🟢 [GIỮ TREO NHÂN VẬT] '{curr.name}' còn mốc quà online! Tiếp tục giữ treo.")
-            return conn, curr, lsetting
-
-        for char in all_chars:
-            if char.id == curr.id:
-                continue
-
-            try:
-                AuthManager.leave_character(conn)
-            except Exception:
-                pass
-            time.sleep(0.5)
-
-            enter_ok = False
-            try:
-                enter_ok = AuthManager.enter_character(conn, char.id, lsetting, device_id=dev["android_id"], char_info=char)
-            except Exception:
-                enter_ok = False
-
-            if not enter_ok:
-                self._safe_close_conn(conn)
-                conn = None
-                new_conn, new_login = AuthManager.reconnect_game_session(
-                    settings.game_host, settings.game_port,
-                    settings.master_host, settings.master_port,
-                    username, password, proxy=proxy
-                )
-                if new_conn:
-                    conn = new_conn
-                    self.register_connection(username, conn)
-                    lsetting = new_login
-                    try:
-                        enter_ok = AuthManager.enter_character(conn, char.id, lsetting, device_id=dev["android_id"], char_info=char)
-                    except Exception:
-                        enter_ok = False
-
-            if not enter_ok:
-                continue
-
-            curr = char
-            st_c, it_c, cd_c, all_done_c = self.claim_reward(conn, curr, username, proxy, f"{thread_tag} [{curr.name}]")
-            if not all_done_c:
-                self.log(f"{thread_tag} 🟢 [CHỌN ĐƯỢC NV TREO QUÀ] Nhân vật '{curr.name}' còn mốc quà online! Bắt đầu treo.")
-                return conn, curr, lsetting
-
-        return conn, curr, lsetting
+        return self._select_next_afk_character(
+            conn, curr, all_chars, lsetting, dev, username, password, proxy, thread_tag, server_info=server_info
+        )
 
     def get_lottery_summary_message(self) -> str:
         # Lấy thống kê tổng quát và chi tiết từ DailyHistoryManager
@@ -956,13 +950,13 @@ class OnlineRewardRunner(CharacterLoopRunner):
         # Tự động rút thưởng hoặc vấn đáp luân phiên 3 nhân vật nếu đến giờ và chưa hoàn thành hôm nay
         if self.is_any_lottery_due(chars_to_check, username) and not self.is_server_stopped(g_host, g_port):
             active_conn, char, login_setting = self.execute_account_lottery_rotation(
-                active_conn, char, chars_to_check, login_setting, dev, username, password, proxy, thread_tag or char_tag
+                active_conn, char, chars_to_check, login_setting, dev, username, password, proxy, thread_tag or char_tag, server_info=server_info
             )
             char_tag = f"{thread_tag} [{char.name}]" if thread_tag else f"[{char.name}]"
 
         if self.is_any_quiz_due(chars_to_check, username) and not self.is_server_stopped(g_host, g_port):
             active_conn, char, login_setting = self.execute_account_quiz_rotation(
-                active_conn, char, chars_to_check, login_setting, dev, username, password, proxy, thread_tag or char_tag
+                active_conn, char, chars_to_check, login_setting, dev, username, password, proxy, thread_tag or char_tag, server_info=server_info
             )
             char_tag = f"{thread_tag} [{char.name}]" if thread_tag else f"[{char.name}]"
 
@@ -1027,12 +1021,12 @@ class OnlineRewardRunner(CharacterLoopRunner):
                         next_claim_time = 0.0
                         if self.is_any_lottery_due(chars_to_check, username):
                             active_conn, char, login_setting = self.execute_account_lottery_rotation(
-                                active_conn, char, chars_to_check, login_setting, dev, username, password, proxy, thread_tag or char_tag
+                                active_conn, char, chars_to_check, login_setting, dev, username, password, proxy, thread_tag or char_tag, server_info=server_info
                             )
                             char_tag = f"{thread_tag} [{char.name}]" if thread_tag else f"[{char.name}]"
                         if self.is_any_quiz_due(chars_to_check, username):
                             active_conn, char, login_setting = self.execute_account_quiz_rotation(
-                                active_conn, char, chars_to_check, login_setting, dev, username, password, proxy, thread_tag or char_tag
+                                active_conn, char, chars_to_check, login_setting, dev, username, password, proxy, thread_tag or char_tag, server_info=server_info
                             )
                             char_tag = f"{thread_tag} [{char.name}]" if thread_tag else f"[{char.name}]"
                     else:
@@ -1109,7 +1103,7 @@ class OnlineRewardRunner(CharacterLoopRunner):
             if self.lottery_requested:
                 if self.is_any_lottery_due(chars_to_check, username):
                     active_conn, char, login_setting = self.execute_account_lottery_rotation(
-                        active_conn, char, chars_to_check, login_setting, dev, username, password, proxy, thread_tag or char_tag
+                        active_conn, char, chars_to_check, login_setting, dev, username, password, proxy, thread_tag or char_tag, server_info=server_info
                     )
                     char_tag = f"{thread_tag} [{char.name}]" if thread_tag else f"[{char.name}]"
                 last_event_check = now
@@ -1117,7 +1111,7 @@ class OnlineRewardRunner(CharacterLoopRunner):
             if self.quiz_requested:
                 if self.is_any_quiz_due(chars_to_check, username):
                     active_conn, char, login_setting = self.execute_account_quiz_rotation(
-                        active_conn, char, chars_to_check, login_setting, dev, username, password, proxy, thread_tag or char_tag
+                        active_conn, char, chars_to_check, login_setting, dev, username, password, proxy, thread_tag or char_tag, server_info=server_info
                     )
                     char_tag = f"{thread_tag} [{char.name}]" if thread_tag else f"[{char.name}]"
                 last_event_check = now
